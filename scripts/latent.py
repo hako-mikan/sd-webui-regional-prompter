@@ -1,4 +1,6 @@
 import copy
+import re
+import sys
 from pprint import pprint
 import torch
 from modules import devices, shared, extra_networks
@@ -7,16 +9,14 @@ from torchvision.transforms import InterpolationMode, Resize  # Mask.
 import scripts.attention as att
 from scripts.regions import floatdef
 from scripts.attention import makerrandman
+from scripts.blocks import areas_of, varied
 from scripts.lora_compat import regional_loader
+from scripts.negpip_engine import text_axis
+from scripts.rows import split_rows, token_length
 
 from modules import launch_utils
 forge = launch_utils.git_tag()[0:2] == "f2" or launch_utils.git_tag().split(" ")[0] == "neo"
 reforge = launch_utils.git_tag()[0:2] == "f1" or launch_utils.git_tag().split(" ")[0] == "classic"
-
-try:
-    from modules import sd_hijack
-except (ImportError, ModuleNotFoundError):
-    sd_hijack = None
 
 try:
     from modules import sd_hijack
@@ -64,11 +64,8 @@ def setuploras(self):
 
     # Latent blending is independent of region LoRA switching. In particular the
     # LLM models only support global LoRAs, which must use the host unchanged.
-    if forge or reforge:
-        if getattr(self, "is_llm_te", False):
-            hook_neo_cond_batch(self)
-        else:
-            hook_unet_wrapper(self)
+    if (forge or reforge) and not hook_neo_cond_batch(self):
+        hook_unet_wrapper(self)
     if forge and not self.region_lora:
         return
     if region_lora_active:
@@ -107,6 +104,17 @@ def setuploras(self):
             print("Regional Prompter: could not find a place to watch the text encoder, the region LoRA will not switch")
 
 
+def setup_blending(self):
+    """Prompt mode in Latent has no LoRAs to switch, but its regions have to be put
+    together all the same. On A1111 the denoised callback does it."""
+    global lactive, labug
+    if not (forge or reforge):
+        return
+    lactive, labug = True, self.debug
+    if not hook_neo_cond_batch(self):
+        hook_unet_wrapper(self)
+
+
 def hook_unet_wrapper(self):
     unet = shared.sd_model.forge_objects.unet
     if any(patcher is unet for _, patcher, _, _ in saved_unet_wrappers):
@@ -141,8 +149,8 @@ def hook_text_encoder_start(clip):
     for key in order:
         for name, module in encoders[key].named_modules():
             if name.endswith(TE_TRIPWIRES):
-                if not hasattr(module, "rp_original_forward"):
-                    module.rp_original_forward = module.forward
+                if not hasattr(module, "_regional_prompter_forward"):
+                    module._regional_prompter_forward = module.forward
                     saved_te_forwards.append((module, "forward" in module.__dict__))
                 module.forward = forge_linear_forward.__get__(module)
                 return True
@@ -150,22 +158,46 @@ def hook_text_encoder_start(clip):
 
 
 ###################################################
-###### Latent method on the Forge Neo DiT models
-# Neo makes no promise to compute every region in one call. sampling_function
-# pops as many conditionings as it thinks will fit in the free VRAM and calls the
-# model function wrapper once per batch, so the number of regions the wrapper is
-# handed changes from step to step, with the batch size, and with whatever else
-# is on the card. At CFG 1 it drops the negative pass altogether, which is what
-# every distilled model runs at. Guessing at the batch cannot be made reliable.
+###### Latent method on the Forges, and everything that needs the regions one by one
+# The Forges make no promise to compute every region in one call. The sampling
+# function pops as many conditionings as it thinks will fit in the free VRAM and calls
+# the model function wrapper once per batch, so the number of regions the wrapper is
+# handed changes from step to step, with the batch size, and with whatever else is on
+# the card. Forge Neo also computes them one by one as soon as batch_cond_uncond is
+# off, and drops the negative pass altogether at CFG 1. Guessing at the batch cannot be
+# made reliable, and got the U-Nets wrong on Neo in Latent mode for exactly that reason.
 #
 # So replace the function that does the batching instead. There the whole list of
 # conditionings arrives at once and in order, one call per step, and the regions
 # can simply be summed under their masks. That is also less memory than before,
 # since one region is on the card at a time rather than all of them.
 
-def region_filters(self, x):
+def batching_module():
+    """The module whose sampling function hands the conditionings to
+    calc_cond_uncond_batch: Forge and Forge Neo, or Forge Classic. None where it is
+    done in another way, as on A1111 and recent reForge."""
+    try:
+        from backend.sampling import sampling_function as sf
+        return sf
+    except ImportError:
+        pass
+    samplers = sys.modules.get("ldm_patched.modules.samplers")
+    function = getattr(samplers, "sampling_function", None)
+    if "calc_cond_uncond_batch" in getattr(getattr(function, "__code__", None), "co_names", ()):
+        return samplers
+    return None
+
+
+def region_filters(self, x, count):
     """The region masks at the resolution of this latent. Anima and Krea2 carry a
     five dimensional Wan latent, so the mask gains a frame axis to line up."""
+    if "Pro" in self.mode:
+        # made from the attention maps by denoiser_callback_s, for every image on its own
+        if not att.maskready:
+            return [torch.full((1, 1, 1), 1.0 if i == 0 else 0.0, device=x.device) for i in range(count)]
+        per = len(self.filters) // max(1, x.shape[0])
+        return [torch.stack([self.filters[b * per + i] for b in range(x.shape[0])]).to(x.dtype) for i in range(per)]
+
     five = x.dim() == 5
     c = x.shape[1]
     h, w = (x.shape[3], x.shape[4]) if five else (x.shape[2], x.shape[3])
@@ -173,8 +205,10 @@ def region_filters(self, x):
     ready = self.filters and getattr(self, "filtershw", None) == (h, w)
     if not ready:
         if "Ran" in self.mode:
-            sors = [self.ranbase] + self.ransors if self.usebase else list(self.ransors)
-            self.filters = sors if sors[0].shape[-2:] == (h, w) else hrchange(self.ransors, h, w)
+            images = range(x.shape[0]) if varied(self) else (0,)
+            sors = [[area.reshape(1, *area.shape[-2:]) for area in fitted(areas_of(self, image), h, w)] for image in images]
+            # (images, 1, h, w) where they differ
+            self.filters = [torch.stack(regions) for regions in zip(*sors)] if len(images) > 1 else sors[0]
         else:
             masks = (self.regmasks, self.regbase) if "Mask" in self.mode else self.aratios
             self.filters = makefilters(c, h, w, masks, self.mode, self.usebase, self.bratios, "Mas" in self.mode)
@@ -182,67 +216,181 @@ def region_filters(self, x):
 
     filters = [f if torch.is_tensor(f) else torch.full((c, h, w), float(f), device=x.device) for f in self.filters]
     if five:
-        filters = [f.unsqueeze(1) if f.dim() == 3 else f for f in filters]
+        filters = [f.unsqueeze(-3) if f.dim() > 2 else f for f in filters]
     return filters
 
 
-def neo_attention_batch(self, original, model, cond, uncond, x_in, timestep, model_options):
-    """Attention mode. Every region's prompt is joined into one context and the
-    model runs once, with the attention masked so that an image token only sees
-    the text of its own region. The regions still share the image half of the
-    attention, which is what keeps it one picture rather than a collage."""
+def image_groups(conds, batch, alike=True):
+    """[(images, conditionings), ...] with one conditioning per region, in their order.
 
-    axis = att.DIT_TEXT_AXIS.get(getattr(self, "dit_kind", None), 1)
+    Forge Neo splits a batch whose prompts differ in length: a conditioning then names
+    the images it is for in batch_indices, and there are more of them than regions.
+    alike: the images can share a call. images is None when that is the whole batch."""
+    split = any("batch_indices" in one for one in conds)
+    if not split and alike:
+        return [(None, conds)]
+    if not split and not hasattr(batching_module(), "conditioning_batch"):
+        return [(None, conds)]  # no way to compute one image of the batch alone here
 
-    def merged(conds):
-        """One conditioning holding every region's prompt, plus which region each
-        of its tokens came from."""
-        raw = []
-        for one in conds:
-            held = one.get("model_conds", {}).get("c_crossattn")
-            if held is None:
-                return None, None
-            raw.append(held.cond)
+    order = [(one.get("rp_term", i), one) for i, one in enumerate(conds)]
+    found = {}
+    for image in range(batch):
+        own = sorted((term for term in order if image in term[1].get("batch_indices", range(batch))), key=lambda term: term[0])
+        key = tuple(id(one) for _, one in own) + (() if alike else (image,))
+        found.setdefault(key, ([one for _, one in own], []))[1].append(image)
+    return [(images, [of_images(one, images, batch) for one in own]) for own, images in found.values()]
 
-        shape = lambda c: c.shape[:axis] + c.shape[axis + 1:]
-        if len({shape(c) for c in raw}) > 1:
-            return None, None
 
-        owner = torch.cat([torch.full((c.shape[axis],), i, dtype=torch.long) for i, c in enumerate(raw)])
-        entry = dict(conds[0])
-        model_conds = dict(entry["model_conds"])
-        model_conds["c_crossattn"] = model_conds["c_crossattn"]._copy_with(torch.cat(raw, dim=axis))
-        entry["model_conds"] = model_conds
-        return entry, owner
+def of_images(entry, images, batch):
+    """A conditioning cut down to some of the images it is for."""
+    held = list(entry.get("batch_indices", range(batch)))
+    if held == images and "batch_indices" in entry:
+        return entry
+    rows = [held.index(image) for image in images]
+    conds = {key: value._copy_with(value.cond[rows])
+             if torch.is_tensor(value.cond) and value.cond.dim() and value.cond.shape[0] == len(held) else value
+             for key, value in entry["model_conds"].items()}
+    return dict(entry, batch_indices=images, model_conds=conds)
 
-    entry, owner = merged(cond)
-    if entry is None:
+
+def with_text(entry, cond):
+    """The same conditioning with another text."""
+    held = entry["model_conds"]["c_crossattn"]
+    return dict(entry, model_conds=dict(entry["model_conds"], c_crossattn=held._copy_with(cond)))
+
+
+def joined_regions(self, entries, spans):
+    """One conditioning holding every region's prompt, which region each of its tokens
+    came from, and where the NegPiP words are. None when they do not fit together."""
+    held = [one.get("model_conds", {}).get("c_crossattn") for one in entries]
+    if any(one is None for one in held):
+        return None
+    raw = [one.cond for one in held]
+    axis = text_axis(self.dit_kind, raw[0])
+    if len({one.shape[:axis] + one.shape[axis + 1:] for one in raw}) > 1:
+        return None
+
+    owner = torch.cat([torch.full((one.shape[axis],), i, dtype=torch.long) for i, one in enumerate(raw)])
+    moved, at = [], 0
+    for one, own in zip(raw, spans):
+        moved += [(at + start, at + end, weights) for start, end, weights in own]
+        at += one.shape[axis]
+    return with_text(entries[0], torch.cat(raw, dim=axis)), owner, moved
+
+
+# Images divided differently need an attention mask each, of tokens times tokens. Up to
+# this many entries they go through the model together, beyond it one by one
+LARGEST_MASKS = 2 ** 28
+
+
+def regional_batch(self, original, model, cond, uncond, x_in, timestep, model_options):
+    """Stands in for calc_cond_uncond_batch: the prediction of the positive prompt
+    with every region where it belongs, and that of the negative one.
+
+    Attention mode joins every region's prompt into one context and runs the model
+    once, with the attention masked so that an image token only sees the text of its
+    own region. The regions still share the image half of the attention, which is what
+    keeps it one picture rather than a collage. Latent mode runs the model once per
+    region. NegPiP on the DiT models adds its words to either on the way."""
+    batch = x_in.shape[0]
+    words = self.words if self.words.live and self.words.kind != "UNet" else None
+    attention = getattr(self, "dit_attn", False)
+    latent = "La" in self.calc and lactive
+    regional = (attention or latent) and len(cond) > 1 and not self.hr_returner()
+
+    if not regional and words is None:
         return original(model, cond, uncond, x_in, timestep, model_options)
 
-    att.set_neo_context(owner)
-    try:
-        out_cond, _ = original(model, [entry], None, x_in, timestep, model_options)
-    finally:
-        att.set_neo_context(None)
+    def run(positive, negative, spans=(), owner=None, rows=None):
+        self.layout_rows = rows
+        if words is not None:
+            words.spans = list(spans)
+            words.text_base = x_in.shape[-2] * x_in.shape[-1]
+        att.set_neo_context(owner, [span[:2] for span in spans])
+        try:
+            return original(model, positive, negative, x_in, timestep, model_options)
+        finally:
+            self.layout_rows = None
+            att.set_neo_context(None)
+            if words is not None:
+                words.spans = []
 
+    def add_words(entry, positive, images, region):
+        if words is None:
+            return entry, []
+        text, spans = words.extend(entry["model_conds"]["c_crossattn"].cond, words.get(positive, images[0] if images else 0, region))
+        return (with_text(entry, text), spans) if spans else (entry, [])
+
+    alike = words is None or words.alike
+    layouts = attention and varied(self)
+    if layouts and batch * (x_in.shape[-2] * x_in.shape[-1] / 4) ** 2 > LARGEST_MASKS:
+        alike = False
+    out_cond, covered, first = (torch.zeros_like(x_in) for _ in range(3))
+
+    for images, entries in image_groups(cond, batch, alike):
+        own = member(images, x_in)
+        extended = [add_words(entry, True, images, i) for i, entry in enumerate(entries)]
+
+        if regional and attention:
+            joined = joined_regions(self, [entry for entry, _ in extended], [spans for _, spans in extended])
+            if joined is not None:
+                entry, owner, spans = joined
+                out_cond += run([entry], None, spans, owner, tuple(images or range(batch)) if layouts else None)[0]
+                covered += own
+                continue
+
+        filters = region_filters(self, x_in, len(entries)) if regional and latent else []
+        if len(filters) < len(entries):
+            if regional and labug:
+                print(f"Regional Prompter: {len(entries)} regions but {len(filters)} masks, leaving it alone")
+            filters = [torch.full((1, 1, 1), 1.0 / len(entries))] * len(entries)
+
+        for i, (entry, spans) in enumerate(extended):
+            if region_lora_active:
+                regioner.set_region(i)
+            self.rowmap.region = i
+            region_out = run([entry], None, spans)[0]
+            share = filters[i].to(device=x_in.device, dtype=x_in.dtype) * own
+            out_cond += region_out * share
+            covered += share
+            if i == 0:
+                first += region_out
+
+    self.rowmap.region = None
     if uncond is None:
-        return out_cond, torch.zeros_like(x_in)
+        out_uncond = torch.zeros_like(x_in)
+    else:
+        if region_lora_active:
+            regioner.set_region(len(cond))
+        if words is None or not any(words.get(False, image) for image in range(batch)):
+            _, out_uncond = original(model, [], uncond, x_in, timestep, model_options)
+        else:
+            out_uncond = torch.zeros_like(x_in)
+            for images, entries in image_groups(uncond, batch, alike):
+                for entry in entries:
+                    entry, spans = add_words(entry, False, images, 0)
+                    out_uncond += run([], [entry], spans)[1]
 
-    nentry, nowner = merged(uncond) if len(uncond) > 1 else (uncond[0], None)
-    if nentry is None:
-        nentry, nowner = uncond[0], None
+    # an area no region claims shows the negative prompt alone, as on A1111, or the
+    # first region when there is no negative pass
+    out_cond += (1 - covered) * (first if uncond is None else out_uncond)
 
-    att.set_neo_context(nowner)
-    try:
-        _, out_uncond = original(model, [], [nentry], x_in, timestep, model_options)
-    finally:
-        att.set_neo_context(None)
-
+    # The guidance is multiplied by the sum of the strengths, one for each region
+    strength = sum(one.get("strength", 1.0) for one in cond if 0 in one.get("batch_indices", (0,)))
+    if regional and strength and abs(strength - 1.0) > 1e-6:
+        out_cond = out_uncond + (out_cond - out_uncond) / strength
     return out_cond, out_uncond
 
 
+def member(images, x):
+    """1 for the images of a batch that are in the list, 0 for the others."""
+    out = torch.zeros((x.shape[0],) + (1,) * (x.dim() - 1), device=x.device, dtype=x.dtype)
+    out[slice(None) if images is None else images] = 1
+    return out
+
+
 def normalise_cond_strengths(model, x, timestep, uncond, cond, cond_scale, model_options, seed):
-    """Neo multiplies the guidance by the sum of the conditioning strengths. That
+    """The Forges multiply the guidance by the sum of the conditioning strengths. That
     is meant for the edit models, where one conditioning carries a real weight,
     but composable diffusion gives every prompt a strength of 1, so the sum comes
     out as the number of regions: two regions doubled the CFG, three tripled it.
@@ -255,72 +403,89 @@ def normalise_cond_strengths(model, x, timestep, uncond, cond, cond_scale, model
     predictions are averaged, so this leaves the result alone and only puts the
     guidance back where the user set it."""
     if nactive and cond is not None and len(cond) > 1:
-        total = sum(one.get("strength", 1.0) for one in cond)
+        # with batch_indices only the conditionings of the same image add up
+        total = sum(one.get("strength", 1.0) for one in cond if 0 in one.get("batch_indices", (0,)))
         if total:
             for one in cond:
                 one["strength"] = one.get("strength", 1.0) / total
     return model, x, timestep, uncond, cond, cond_scale, model_options, seed
 
 
-def hook_neo_cond_batch(self):
-    global nactive
-    nactive = True
+# Where the replaced function keeps the one it replaced. The name has to be one that no
+# other extension uses. Extensions that grew out of this one, V-Gate Regional among
+# them, look for "rp_original" when they clean up, and they clean up on every
+# generation, switched on or not: they took this hook out right after it was put in, and
+# Latent mode came out with all regions mixed into each other.
+HOOK_MARK = "_regional_prompter_original"
+nowner = None   # the script whose generation is running
+nbusy = False
 
-    from backend.sampling import sampling_function as sf
+
+def hook_neo_cond_batch(self):
+    global nactive, nowner
+    sf = batching_module()
+    if sf is None:
+        return False
+    nactive, nowner = True, self
 
     unet = shared.sd_model.forge_objects.unet
     if hasattr(unet, "add_conditioning_modifier"):
         unet.add_conditioning_modifier(normalise_cond_strengths, ensure_uniqueness=True)
         if not any(patcher is unet for _, patcher in saved_cond_patchers):
             saved_cond_patchers.append((shared.sd_model, unet))
-    else:
-        print("Regional Prompter: cannot reach the conditioning modifiers, "
-              "the guidance will be multiplied by the number of regions")
 
-    if getattr(sf.calc_cond_uncond_batch, "rp_hooked", False):
-        return
+    if hasattr(sf.calc_cond_uncond_batch, HOOK_MARK):
+        return True
 
     original = sf.calc_cond_uncond_batch
 
     def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options):
-        if not nactive or cond is None or len(cond) < 2:
+        global nbusy
+        # busy: another extension put its own around this one, and this is the call
+        # that comes back through it
+        if not nactive or nbusy or not cond:
             return original(model, cond, uncond, x_in, timestep, model_options)
+        nbusy = True
+        whole = lambda: regional_batch(nowner, original, model, cond, uncond, x_in, timestep, model_options)
+        try:
+            if nowner.start.wanted(nowner):
+                return nowner.start.predict(nowner, original, whole, model, cond, uncond, x_in, timestep, model_options)
+            return whole()
+        finally:
+            nbusy = False
 
-        if getattr(self, "dit_attn", False):
-            return neo_attention_batch(self, original, model, cond, uncond, x_in, timestep, model_options)
-
-        if not lactive:
-            return original(model, cond, uncond, x_in, timestep, model_options)
-
-        filters = region_filters(self, x_in)
-        if len(filters) < len(cond):
-            if labug:
-                print(f"Regional Prompter: {len(cond)} regions but {len(filters)} masks, leaving it alone")
-            return original(model, cond, uncond, x_in, timestep, model_options)
-
-        out_cond = torch.zeros_like(x_in)
-        for i, one in enumerate(cond):
-            if region_lora_active:
-                regioner.set_region(i)
-            region_out, _ = original(model, [one], None, x_in, timestep, model_options)
-            out_cond += region_out * filters[i].to(device=region_out.device, dtype=region_out.dtype)
-
-        if uncond is None:
-            return out_cond, torch.zeros_like(x_in)
-
-        if region_lora_active:
-            regioner.set_region(0)
-        _, out_uncond = original(model, [], uncond, x_in, timestep, model_options)
-        return out_cond, out_uncond
-
-    calc_cond_uncond_batch.rp_hooked = True
-    calc_cond_uncond_batch.rp_original = original
+    setattr(calc_cond_uncond_batch, HOOK_MARK, original)
     sf.calc_cond_uncond_batch = calc_cond_uncond_batch
+    hook_cond_order(sf)
+    return True
+
+
+def hook_cond_order(sf):
+    """Prompts of different length arrive grouped by length on Forge Neo, which loses
+    the order of the regions as soon as the images of a batch differ. Note which
+    region each group is, going through them the same way it does."""
+    original = getattr(sf, "compile_weighted_conditions", None)
+    shape = getattr(sys.modules.get("backend.sampling.condition"), "conditioning_shape", None)
+    if original is None or shape is None or hasattr(original, HOOK_MARK):
+        return
+
+    def compile_weighted_conditions(cond, weights):
+        compiled = original(cond, weights)
+        if isinstance(cond, list):
+            keys = dict.fromkeys((term, shape(cond[index]), weight)
+                                 for image in weights for term, (index, weight) in enumerate(image))
+            if len(keys) == len(compiled):
+                for key, one in zip(keys, compiled):
+                    one["rp_term"] = key[0]
+        return compiled
+
+    setattr(compile_weighted_conditions, HOOK_MARK, original)
+    sf.compile_weighted_conditions = compile_weighted_conditions
 
 
 def unhook_neo_cond_batch():
-    global nactive
-    nactive = False
+    global nactive, nowner
+    nactive, nowner = False, None
 
     patchers = [patcher for _, patcher in saved_cond_patchers]
     models = [model for model, _ in saved_cond_patchers] + [shared.sd_model]
@@ -335,14 +500,12 @@ def unhook_neo_cond_batch():
             modifiers.remove(normalise_cond_strengths)
     saved_cond_patchers.clear()
 
-    try:
-        from backend.sampling import sampling_function as sf
-    except Exception:
-        return
-
-    original = getattr(sf.calc_cond_uncond_batch, "rp_original", None)
-    if original is not None:
-        sf.calc_cond_uncond_batch = original
+    sf = batching_module()
+    for name in ("calc_cond_uncond_batch", "compile_weighted_conditions"):
+        # one that somebody has wrapped by now stays, and passes everything through
+        original = getattr(getattr(sf, name, None), HOOK_MARK, None)
+        if original is not None:
+            setattr(sf, name, original)
 
 
 def cloneparams(orig,target):
@@ -370,23 +533,34 @@ def cloneparams(orig,target):
 # [Batch1-Area3, Batch2-Area1] -> [Batch1-Area2, Batch2-Area2] 
 # [Batch2-Area2, Batch2-Area3] -> [Batch1-Area3, Batch2-Area3] 
 
+def hires_size(self, height, width):
+    """The web-uis round the size of the hires pass in ways of their own, Forge Neo to
+    a multiple of 64 for one. Take it from the latent that is actually computed."""
+    if not self.in_hr:
+        self.latent_scale = self.h / height
+    elif self.hr:
+        scale = getattr(self, "latent_scale", None) or 8
+        self.hr_h, self.hr_w = int(height * scale), int(width * scale)
+
 def denoiser_callback_s(self, params: CFGDenoiserParams):
     self.step = params.sampling_step
     self.total_step = params.total_sampling_steps
 
     self.pn = self.pn_s
 
-    if hasattr(params,"text_cond") and params.text_cond is not None:
-        if "DictWithShape" in params.text_cond.__class__.__name__:
-            self.cshape = params.text_cond[list(params.text_cond.keys())[0]].shape[1]
-        else:
-            self.cshape = params.text_cond.shape[1]
+    # ADetailer generates while everything is still in place. Its pictures have prompts
+    # of their own, and NegPiP and V-Gate know nothing about those
+    current = getattr(getattr(params, "denoiser", None), "p", None)
+    self.words.paused = self.vgate.paused = self.start.paused = (
+        current is not None and self.owner is not None and current is not self.owner)
 
-    if hasattr(params,"text_uncond") and params.text_uncond is not None:
-        if "DictWithShape" in params.text_uncond.__class__.__name__:
-            self.ucshape = params.text_uncond[list(params.text_uncond.keys())[0]].shape[1]
-        else:
-            self.ucshape = params.text_uncond.shape[1]
+    text_cond, text_uncond = getattr(params, "text_cond", None), getattr(params, "text_uncond", None)
+    self.cshape, self.ucshape = token_length(text_cond), token_length(text_uncond)
+    self.rowmap.record(text_cond, text_uncond, len(split_rows(text_cond)) // max(1, self.batch_size))
+    self.words.step = params.sampling_step
+    if self.vgate.active and not self.vgate.paused:
+        self.vgate.on_step(params, self.in_hr)
+    hires_size(self, params.x.shape[-2], params.x.shape[-1])
 
     if self.only_r and not self.diff:
         return
@@ -457,6 +631,8 @@ def denoiser_callback_s(self, params: CFGDenoiserParams):
         batch = self.batch_size
         areas = xt.shape[0] // batch -1
         if forge: return
+        # the prompts of a region are next to each other from here on
+        if areas > 0: self.rowmap.by_region = True
         # SBM Stale version workaround.
         if hasattr(params,"text_cond"):
             if "DictWithShape" in params.text_cond.__class__.__name__:
@@ -534,17 +710,17 @@ def denoised_callback_s(p1, p2 = None, p3 = None):
 
             if indrebuild:
                 if "Ran" in self.mode:
-                    if self.filters == []:
-                        self.filters = [self.ranbase] + self.ransors if self.usebase else self.ransors
-                    elif self.filters[0][:,:].size() != x[0,0,:,:].size():
-                        self.filters = hrchange(self.ransors,x.shape[2], x.shape[3])
+                    # one after another for every image, as they are looked up below
+                    images = range(batch) if varied(self) else (0,)
+                    self.filters = [f.reshape(1, *x.shape[2:]).expand(x[0].shape) for image in images
+                                    for f in fitted(areas_of(self, image), x.shape[2], x.shape[3])]
                 else:
                     if "Mask" in self.mode:
                         masks = (self.regmasks,self.regbase)
                     else:
                         masks = self.aratios  #makefilters(c,h,w,masks,mode,usebase,bratios,indmask = None)
                     self.filters = makefilters(x.shape[1], x.shape[2], x.shape[3],masks, self.mode, self.usebase, self.bratios, "Mas" in self.mode)
-                self.filters = [f for f in self.filters]*batch
+                self.filters = self.filters if len(self.filters) == areas * batch else [f for f in self.filters]*batch
         else:
             if not att.maskready:
                 self.filters = [1,*[0 for a in range(areas - 1)]] * batch
@@ -629,6 +805,9 @@ def forge_make_chenge_list(batch, length):
 ######################################################
 ##### Latent Method
 
+def fitted(areas, h, w):
+    return areas if tuple(areas[0].shape[-2:]) == (h, w) else hrchange(areas, h, w)
+
 def hrchange(filters,h, w):
     out = []
     for filter in filters:
@@ -653,7 +832,7 @@ def lora_namer(self, p, lnter, lnur):
         name_to_hash[lora.network_on_disk.alias] = lora.network_on_disk.filename
         name_to_hash[lora.network_on_disk.name] = lora.network_on_disk.filename
     
-    subprompts = self.current_prompts[0].split("AND")
+    subprompts = re.split(r"\bAND\b", self.current_prompts[0])
     ldictlist_u =[ldict_u.copy() for i in range(len(subprompts)+1)]
     ldictlist_te =[ldict_te.copy() for i in range(len(subprompts)+1)]
 
@@ -695,6 +874,9 @@ def lora_namer(self, p, lnter, lnur):
                 
     if self.debug: print("Regioner lorder: ",lorder)
     global regioner
+    if forge:
+        # the strengths of the last region of the batch before are still in the patches
+        regioner.restore(saved_lora_model)
     regioner.__init__(self.lstop,self.lstop_hr)
     u_llist = [d.copy() for d in ldictlist_u[1:]]
     u_llist.append(ldictlist_u[0].copy())
@@ -788,6 +970,7 @@ class LoRARegioner:
         self.stopped_hr = False
         self.orig_weight = {}
         self.orig_te_weight = {}
+        self.paused = False # while something other than the prompt is being encoded
 
         try:
             import lora_ctl_network as ctl
@@ -845,6 +1028,7 @@ class LoRARegioner:
         return lorakey
 
     def te_start(self):
+        if self.paused: return
         self.mlist = self.te_llist[self.te_count % len(self.te_llist)]
         if self.mlist == {}: return
         self.te_count += 1
@@ -916,6 +1100,7 @@ class LoRARegioner:
             self.orig_te_weight = {}
 
     def te_start_f(self):
+        if self.paused: return
         self.mlist = self.te_llist[self.te_count % len(self.te_llist)]
         if self.mlist == {}: return
         self.te_count += 1
@@ -1014,7 +1199,7 @@ def forge_linear_forward(self, x):
     Neo the text encoder can be fp8, mixed precision or gguf, and each of those
     multiplies differently."""
     regioner.te_start_f()
-    return self.rp_original_forward(x)
+    return self._regional_prompter_forward(x)
 
 def changethelora(name):
     if lactive:
@@ -1079,10 +1264,10 @@ def unloadlorafowards(self):
 
     for module, had_instance in saved_te_forwards:
         if had_instance:
-            module.forward = module.rp_original_forward
+            module.forward = module._regional_prompter_forward
         else:
             module.__dict__.pop("forward", None)
-        del module.rp_original_forward
+        del module._regional_prompter_forward
     saved_te_forwards.clear()
 
     for model, unet, original, wrapper in saved_unet_wrappers:

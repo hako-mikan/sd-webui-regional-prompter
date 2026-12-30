@@ -9,6 +9,31 @@
 [<img src="https://img.shields.io/badge/言語-日本語-green.svg?style=plastic" height="25" />](https://github.com/hako-mikan/sd-webui-regional-prompter/blob/main/README.JP.md)
 [<img src="https://img.shields.io/badge/Support-%E2%99%A5-magenta.svg?logo=github&style=plastic" height="25" />](https://github.com/sponsors/hako-mikan)
 
+## Updates 2026.12.29.0000 (JST)
+- new generation mode [V-Gate](#v-gate): all regions in a single pass, also at CFG 1
+- [NegPiP](#negpip) is built in: `(word:-1.0)` takes a word away from the region it is written in, or from the whole picture when the prompt has no regions
+- Prompt mode works on Anima, Z-Image and MOSS-Image, through V-Gate
+- the [Random](#random) division is new: it fits large and small regions into each other like the blocks of Tetris, for a dynamic composition with people in front of and behind each other
+- add [Region Start](#regionstart) (Forge Neo only): for the first steps every region is drawn as a picture of its own, so that fewer people go missing or blend into each other when there are many
+- how long Attention mode holds the regions of Anima apart, 35% of the steps so far, can be changed in the [settings](#anima-end)
+- the self attention penalty of Attention mode on Anima can be changed in the [settings](#anima-penalty), for when more people appear than asked for
+- support Forge Neo 2.34, where regions of different length raised `'list' object has no attribute 'shape'`
+- fix Latent mode on Forge Neo with SD1.5 and SDXL, where the regions were not separated and the picture came out burnt
+- fix a LoRA in the common prompt being applied once per region when a region has a LoRA of its own, which broke the picture with several LoRAs (#422)
+- fix a LoRA used in several regions being added up on A1111 and reForge
+- fix `AND` inside of a region or the common prompt breaking the picture in Attention mode with "disable convert 'AND' to 'BREAK'" (#426)
+- fix regions moving to their neighbour in batches whose prompts differ, as with Dynamic Prompts (#403)
+- fix Attention mode computing with the wrong number of heads on A1111 when the negative prompt is as long as all regions together
+- fix the positive and the negative prompt being mixed up with DDIM, PLMS and UniPC in the same case
+- fix Attention mode with hires fix stopping with `shape ... is invalid for input of size` on Forge Neo, which rounds the size
+- fix Latent with Prompt mode multiplying the CFG scale on the Forges
+- fix the negative prompt vanishing with "Use common negative prompt" and no separator in it, and the tab not switching when an infotext is pasted
+- fix the NegPiP extension cutting prompts at `BREAK` or `AND` after Regional Prompter had been used once, even with it switched off again
+- fix Latent mode mixing all regions, and the checkbox of one panel switching the other one on, with sd-webui-vgate-regional installed
+- the preset file is no longer lost when the web-ui is closed while it is written
+
+**Pictures can differ from earlier versions** where one of these applied, most of all with a LoRA in the common prompt: its strength is now what is written, so raise it if the effect is too weak.
+
 ## Updates 2026.10.25.0100 (JST)
 - support MOSS-Image on Forge Neo, in Latent and Attention mode
 - fix Regional Prompter doing nothing on A1111 and reForge since the update of 2026.09.04, which raised `No module named 'backend'` there
@@ -53,6 +78,7 @@ knits the regions together. This follows what the ComfyUI node
 [Anima Regional Conditioning](https://github.com/Sen-sou/Comfyui-Anima-Regional-Conditioning)
 arrived at. Closing the self attention instead separates the regions harder but
 turns the picture into a collage, each region composing for its own half.
+The penalty can be changed in the [settings](#anima-penalty).
 
 Attention mode costs about the same as Latent mode here for two regions, and
 less as regions are added, since the model runs once rather than once per region.
@@ -154,6 +180,34 @@ Example of Latent mode for [nendoorid](https://civitai.com/models/7269/nendoroid
 [figma](https://civitai.com/models/7984/figma-anime-figures) LoRA separated into left and right sides to create.  
 <img src="https://github.com/hako-mikan/sd-webui-regional-prompter/blob/imgs/sample2.jpg" width="400">
 
+### <a id="v-gate">V-Gate</a>
+Attention and Latent mode compute every region on its own and put the results together. V-Gate runs the model once on a prompt that holds all regions, and changes only the Values of the attention: inside a region the words of its own prompt are amplified, and those of the other regions subtracted. The composition stays that of one picture, borders between the regions hardly show, and it works at CFG 1.
+
+| | SD1.5, SDXL | Anima | Z-Image, Lumina2 | MOSS-Image | Krea2, Flux |
+|---|---|---|---|---|---|
+| A1111, reForge, Forge | ○ | - | - | - | × |
+| Forge Neo | ○ | ○ | ○ | ○ | × |
+
+Where it is not supported, Attention mode is used instead.
+
+- Own strength: how much the words of a region are amplified in it. 1 leaves them as they are.
+- Cross strength: how much of the other regions remains. 1 leaves them as they are, 0 removes them, below 0 pushes away from them.
+- Border of the regions: `exact_mask` keeps to the mask, `voronoi_soft` blends the regions into each other. With many narrow regions the colours of `voronoi_soft` leak into the neighbours.
+- Apply (word:1.5) to the Values as well: emphasis without a shift of the composition. It multiplies the Own strength, so (word:1.1) is a little stronger than the bare word. This also works on the models that ignore emphasis.
+
+Matrix, Mask and Prompt (Prompt-Ex) can be used as in the other modes. LoRAs cannot be separated by region, and the negative prompt has no regions. V-Gate comes from sd-webui-vgate-regional; MiniMax-H3, which that extension also has code for, is not included because none of the web-uis runs it.
+
+Prompt does not use the Divide Ratio. It looks for the place of each prompt in the picture, so the order of the regions is not kept: use Matrix to line people up. The same Own and Cross strength act more strongly in Prompt.
+
+### <a id="negpip">NegPiP</a>
+With "NegPiP" checked, a word with a negative weight is drawn less instead of more. It counts for the region it is written in, in all three modes:
+```
+2girls, street ADDCOMM silver hair, (glasses:-1.5) ADDCOL orange hair, round glasses
+```
+In the common or base prompt it counts for all regions. A word that is in the common prompt and in a region counts once there, with the weight of the region. It also works without any region in the prompt, as long as Regional Prompter is active. Weights between -0.5 and -2 are a good start; on Krea2 the effect is weak. On Anima a weight acts about as strongly in Attention and Latent mode as in V-Gate, and five times stronger in a prompt without regions, as with the extension.
+
+This is the method of [sd-webui-negpip](https://github.com/hako-mikan/sd-webui-negpip). Both can be installed: while Regional Prompter is active and "NegPiP" is checked, the other extension is switched off for that generation, whatever its own checkbox says. Otherwise it works as before, and so it does in the pass ADetailer makes over the faces.
+
 ### Use common prompt
 If this option enabled, first part of the prompt is added to all region parts.
 
@@ -171,6 +225,46 @@ best quality, 20yo lady in garden, red blouse BREAK
 best quality, 20yo lady in garden, blue skirt
 ```
 So you must set 4 prompts for 3 regions. If `Use base prompt` is also enabled 5 prompts are needed. The order is as follows: common, base, prompt1,prompt2,...
+
+## <a id="random">Random</a>
+With `Random` as the `Main Splitting`, the regions are laid out for you: large and small ones, fitted into each other without a gap like the blocks of Tetris. Even columns or rows line everybody up at the same size. Here size and place differ, so people stand in front of and behind each other. It works in Attention, Latent and V-Gate mode; to keep several people apart, V-Gate is the best choice.
+```
+6girls, fighting, dynamic pose BREAK
+1girl, red hair, red dress BREAK
+1girl, orange hair, holding hammer BREAK
+...
+```
+The number of regions is that of the prompt. `ADDCOL`, `ADDROW` and `BREAK` all do the same here.
+
+- Divide Ratio: the size of each region on average. With `2,1,1` the first is about twice as large as the others. What is missing counts as 1.
+- layout seed: decides the layout. At -1 it follows the seed of the image, so every generation gets another one. The value is written into the picture's parameters, and pasting them brings the layout back.
+- difference in size: 0 makes the regions about the same size, 1 as different as possible.
+- shuffle and keep: makes a new layout, shows it and fixes its seed.
+- new one for each seed: sets the layout seed back to -1.
+- visualize and make template: shows the layout for the size and the prompt of the page. At a layout seed of -1 it is one example.
+
+At a layout seed of -1 every image has a layout of its own, within a batch as well, and the seed of an image is enough to get its layout back. Enter a number to give the whole batch the same one.
+
+## <a id="regionstart">Region Start</a>
+Forge Neo only. For the first steps every region is cut out and drawn as a picture of its own. The other steps finish the whole as one picture, in the calculation mode you chose (Attention, Latent or V-Gate).
+
+A model reads `6girls` for the picture as a whole, and somebody whose region is a sixth of it easily goes missing or blends into the neighbours. With Region Start each region is a small picture of one person while the composition forms, so more of them turn up. It does the most together with [Random](#random).
+
+The slider sets the share of the steps that are drawn this way. 0 switches it off. Good values to start from:
+
+|Model|Value|
+|----|----|
+|Anima, Krea 2, MOSS-Image|0.35|
+|SDXL|0.3|
+|Z-Image|0.25|
+|SD1.5|0.2|
+
+- lower it when the borders of the regions stay visible like the panels of a comic, raise it when somebody is missing
+- the number of people is adjusted for you: `6girls` in the common prompt is `1girl` in each of six regions. With fewer people than regions some regions are taken for scenery, and the number is left out. A region that says `1girl` or `2girls` itself is taken at its word
+- an empty region, and what no mask covers, is drawn as part of the whole picture as before
+- it works in the first pass of txt2img only, not in img2img, in the second pass of Hires. fix or in Prompt mode
+- NegPiP and ControlNet do not act on the regions during these steps. They do in all the others
+- the value is written to the infotext
 
 ## <a id="2D">2D region assignment</a>
 You can specify a region in two dimensions. Using a special separator (`ADDCOL/ADDROW`), the area can be divided horizontally and vertically. Starting at the upper left corner, the area is splited by columns when separated by `ADDCOL` and rows when separated by `ADDROW`. The ratio of division is specified as a ratio separated by a semicolon. An example is shown below; although it is possible to use `BREAK` alone to describe only the ratio, it is easier to understand if COL/ROW is explicitly specified. Using `ADDBASE `as the first separator will result in the base prompt. If no ratio is specified or if the ratio does not match the number of separators, all regions are automatically treated as equal multiples.
@@ -361,6 +455,16 @@ Disable the mask editor (this is to fix an issue where CPU usage hits 100% in so
 ###Use old active check box
 Use the old Active button (when using TabExtension).
 
+### <a id="anima-penalty">Anima, Attention mode: penalty on the self attention between regions</a>
+Forge Neo only. How strongly the regions are held apart while the layout is decided, from -2 to 0; the default is -0.6. The value is written into the picture's parameters.
+- With the default, more people than asked for can appear, since a region does not know that somebody is standing next door. For people, use 0 (or -0.1 for up to four of them). With six or more even 0 can give one too many, where V-Gate is the better choice.
+- Closer to 0, regions of different mood or background, night and day say, run into each other.
+
+### <a id="anima-end">Anima, Attention mode: share of the steps in which the regions are held apart</a>
+Forge Neo only. For how much of the steps, counted from the first, the regions are held apart, from 0 to 1; the default is 0.35. The value is written into the picture's parameters.
+- After that nothing holds them apart any more and the model makes one picture of them, in which hair and clothes can take on features of the neighbours.
+- Closer to 1 the features mix less, and the composition is bound more to the borders of the regions.
+
 ## How to Use via API
 The following format is used when utilizing this extension via the API.
 
@@ -378,7 +482,7 @@ Please refer to the table below for each setting in `args`. No. corresponds to t
 |  1  |  Active  |True, False|Bool|False| 
 |  2  | debug   |True, False|Bool|False| 
 |  3  | Mode  |Matrix, Mask, Prompt|Text| Matrix|
-|  4  | Mode (Matrix)|Horizontal, Vertical, Colums, Rows|Text|Columns
+|  4  | Mode (Matrix)|Horizontal, Vertical, Columns, Rows, Random|Text|Columns
 |  5  | Mode (Mask)| Mask |Text|Mask 
 |  6  | Mode (Prompt)| Prompt, Prompt-Ex |Text|Prompt
 |  7 |  Ratios||Text|1,1,1
@@ -386,7 +490,7 @@ Please refer to the table below for each setting in `args`. No. corresponds to t
 |  9 |  Use Base  |True, False|Bool|False| 
 |  10 | Use Common |True, False|Bool|False| 
 |  11 | Use Neg-Common   |True, False|Bool| False| 
-|  12 | Calcmode| Attention, Latent | Text  | Attention
+|  12 | Calcmode| Attention, Latent, V-Gate | Text  | Attention
 |  13 | Not Change AND   |True, False|Bool|False| 
 |  14 | LoRA Textencoder  ||Text|0|  
 |  15 | LoRA U-Net   |  | Text  | 0
@@ -395,6 +499,16 @@ Please refer to the table below for each setting in `args`. No. corresponds to t
 |  18 | LoRA stop step   |  | Text | 0
 |  19 | LoRA Hires stop step   |  | Text | 0
 |  20 | flip   |True, False| Bool | False
+|  21 | NegPiP   |True, False| Bool | True
+|  22 | V-Gate: apply (word:1.5) to the Values   |True, False| Bool | True
+|  23 | V-Gate: own strength   | 0.8 - 3.0 | Number | 1.6
+|  24 | V-Gate: cross strength   | -3.5 - 1.0 | Number | -1.2
+|  25 | V-Gate: border   | exact_mask, voronoi_soft | Text | exact_mask
+|  26 | Random: layout seed   | -1, 0 - 4294967295 | Number | -1
+|  27 | Random: difference in size   | 0 - 1 | Number | 0.5
+|  28 | Region Start (Forge Neo)   | 0 - 1 | Number | 0
+
+The last ones can be left out.
 
 ### Example Settings
 #### Matrix

@@ -1,5 +1,8 @@
 import inspect
 import os.path
+import re
+import time
+from types import SimpleNamespace
 from importlib import reload
 import launch
 from pprint import pprint
@@ -15,7 +18,14 @@ import json  # Presets.
 from json.decoder import JSONDecodeError
 import scripts.attention as att
 from scripts.attention import (TOKENS, hook_forwards, reset_pmasks, savepmasks)
+import scripts.latent as lat
 from scripts.latent import (denoised_callback_s, denoiser_callback_s, lora_namer, setuploras, unloadlorafowards, forge_linear_forward)
+from scripts.negpip_engine import NegPiP, has_negative_words, model_kind
+from scripts.rows import RowMap
+from scripts import blocks
+from scripts.region_start import RegionStart
+from scripts.vgate import VGate, architecture, diffusion_model
+from scripts.vgate import OWN as VGATE_OWN, CROSS as VGATE_CROSS, FIELD as VGATE_FIELD, FIELDS as VGATE_FIELDS
 from scripts.lora_compat import regional_loras, deduplicate_loras, generation_cleanup, supports_region_patches
 from scripts.regions import (MAXCOLREG, IDIM, KEYBRK, KEYBASE, KEYCOMM, KEYPROMPT, ALLKEYS, ALLALLKEYS,
                              create_canvas, draw_region, change_color,#detect_mask, detect_polygons,  
@@ -28,6 +38,11 @@ from functools import wraps
 
 OPT_RP_DISABLE_IMAGE_EDITOR = "regional_prompter_disable_iamgeeditor"
 disable_image_editor = getattr(shared.opts,"regprp_" + OPT_RP_DISABLE_IMAGE_EDITOR, False)
+
+ANIMA_PENALTY = "anima_self_penalty"
+ANIMA_PENALTY_INFO = "RP Anima Self Penalty"
+ANIMA_END = "anima_region_end"
+ANIMA_END_INFO = "RP Anima Region End"
 
 USE_OLD_ACTIVE = "old_active_check"
 use_old_active = getattr(shared.opts,"regprp_" + USE_OLD_ACTIVE, False)
@@ -79,6 +94,10 @@ MATRIXURL = GUIDEURL + r"#2d-region-assignment"
 MASKURL = GUIDEURL + r"#mask-regions-aka-inpaint-experimental-function"
 PROMPTURL = GUIDEURL + r"/blob/main/prompt_en.md"
 PROMPTURL2 = GUIDEURL + r"/blob/main/prompt_ja.md"
+VGATEURL = GUIDEURL + r"#v-gate"
+NEGPIPURL = GUIDEURL + r"#negpip"
+
+CALCMODES = ["Attention", "Latent", "V-Gate"]
 
 
 def ui_tab(mode, submode, eladd):
@@ -94,6 +113,11 @@ def ui_tab(mode, submode, eladd):
             mmode = gr.Radio(label="Main Splitting", choices=submode, value="Columns", type="value", interactive=True,elem_id="RP_main_splitting" + eladd)
             ratios = gr.Textbox(label="Divide Ratio",lines=1,value="1,1",interactive=True,elem_id="RP_divide_ratio" + eladd,visible=True)
         with gr.Row():
+            layout_seed = gr.Number(label="Random: layout seed (-1: follows the seed of the image)", value=-1, precision=0, interactive=True, elem_id="RP_layout_seed" + eladd)
+            layout_variation = gr.Slider(label="Random: difference in size", minimum=0, maximum=1, step=0.05, value=blocks.VARIATION, interactive=True, elem_id="RP_layout_variation" + eladd)
+            shuffle = gr.Button(value="Random: shuffle and keep", elem_id="RP_layout_shuffle" + eladd)
+            follow = gr.Button(value="Random: new one for each seed", elem_id="RP_layout_follow" + eladd)
+        with gr.Row():
             with gr.Column():
                 with gr.Row():
                     twid = gr.Slider(label="Width", minimum=64, maximum=2048, value=512, step=8,elem_id="RP_matrix_width" + eladd)
@@ -107,7 +131,7 @@ def ui_tab(mode, submode, eladd):
             with gr.Column():
                 areasimg = gr.Image(type="pil", show_label  = False, height=256, width=256,source = "upload", interactive=True)
         # Need to add maketemp function based on base / common checks.
-        vret = [mmode, ratios, maketemp, template, areasimg, flipper, thei, twid, overlay]
+        vret = [mmode, ratios, maketemp, template, areasimg, flipper, thei, twid, overlay, layout_seed, layout_variation, shuffle, follow]
     elif mode == "Mask":
         with gr.Row():
             xguide = gr.HTML(value = fhurl(MASKURL, "Inpaint+ mode guide"))
@@ -199,6 +223,12 @@ def mode2tabs(mode):
             vret[i + 1] = mode
     return vret
     
+def pasted_tab(params):
+    """The tab an infotext asks for, for the hidden text box that switches the tabs. Clicking
+    a tab leaves that box alone, so the same name again would be no change and go unnoticed."""
+    tab = params.get("RP Divide mode")
+    return f"{tab} {time.time()}" if tab else None
+
 def tabs2mode(tab, *submode):
     """Converts ui tab + submode list to a single value mode.
     
@@ -280,6 +310,14 @@ class Script(modules.scripts.Script):
         self.filters = []
         self.dit_maskcache = self.dit_textcache = self.dit_jointcache = None
         self.dit_animacache = None
+        self.anima_penalty = anima_penalty()
+        self.anima_end = anima_end()
+        # for the Random division
+        self.layouts = None
+        self.ranbatch, self.ranshares = [], {} # the areas of every image of the batch
+        self.layout_rows = None # the images the attention masks are for, where they differ
+        self.layout_seed, self.layout_variation = 0, blocks.VARIATION
+        self.start = RegionStart()
         self.lora_applied = False
         self.lstop = 2244096 if int(0 if lstop =="" else lstop) == 0 else int(lstop)
         self.lstop_hr = 2244096 if int(0 if lstop_hr =="" else lstop_hr) == 0 else int(lstop_hr)
@@ -301,6 +339,19 @@ class Script(modules.scripts.Script):
         self.hooked = False
         self.condi = 0
 
+        # kept across a reset, they hold the hooks they have to take back
+        if not hasattr(self, "words"):
+            self.words = NegPiP()     # (word:-1.0)
+            self.vgate = VGate()
+            self.rowmap = RowMap()    # which prompt the rows of a model call belong to
+        self.negpip = None            # the NegPiP extension, where it is installed
+        self.words_only = False       # NegPiP without any regions
+        self.seps = None              # what the regions are cut at; the NegPiP extension reads it
+        self.owner = None             # the processing all of this was set up for
+        self.and_counts = None        # how many prompts AND makes of each
+        self.tagged_prompts = None    # the prompts with the LoRA tags of every region
+        self.pt = self.nt = []
+
         self.used_prompt = ""
         self.logprops = ["active","mode","usebase","usecom","usencom","batch_size","is_sdxl","h","w","aratios",
                         "divide","count","eq","pn","hr","pe","step","diff","used_prompt"]
@@ -321,6 +372,12 @@ class Script(modules.scripts.Script):
     infotext_fields = None
     paste_field_names = []
 
+    def after_component(self, component, **kwargs):
+        """The size and the prompt of the page this panel is on, for the preview of Random."""
+        for name in ("prompt", "width", "height"):
+            if kwargs.get("elem_id") in (f"txt2img_{name}", f"img2img_{name}"):
+                self.__dict__.setdefault("page", {})[name] = component
+
     def ui(self, is_img2img):
         filepath = os.path.join(PTPRESET, FLJSON)
 
@@ -338,7 +395,7 @@ class Script(modules.scripts.Script):
                 urlguide = gr.HTML(value = fhurl(GUIDEURL, "Usage guide"))
             with gr.Row():
                 #smode = gr.Radio(label="Divide mode", choices=["Horizontal", "Vertical","Mask","Prompt","Prompt-Ex"], value="Horizontal",  type="value", interactive=True)
-                calcmode = gr.Radio(label="Generation Mode", choices=["Attention", "Latent"], value="Attention",  type="value", interactive=True, elem_id="RP_generation_mode" + eladd,)
+                calcmode = gr.Radio(label="Generation Mode", choices=CALCMODES, value="Attention",  type="value", interactive=True, elem_id="RP_generation_mode" + eladd,)
             with gr.Row(visible=True):
                 # ratios = gr.Textbox(label="Divide Ratio",lines=1,value="1,1",interactive=True,elem_id="RP_divide_ratio",visible=True)
                 baseratios = gr.Textbox(label="Base Ratio", lines=1,value="0.2",interactive=True,  elem_id="RP_base_ratio" + eladd, visible=True)
@@ -347,6 +404,20 @@ class Script(modules.scripts.Script):
                 usecom = gr.Checkbox(value=False, label="Use common prompt",interactive=True,elem_id="RP_usecommon" + eladd)
                 usencom = gr.Checkbox(value=False, label="Use common negative prompt",interactive=True,elem_id="RP_usecommon_negative" + eladd)
             
+            with gr.Row():
+                enable_negpip = gr.Checkbox(value=True, label="NegPiP: draw less of (word:-1.0), in its own region",interactive=True, elem_id="RP_negpip" + eladd)
+            with gr.Row(visible=neo):
+                region_start = gr.Slider(label="Region Start: share of the steps in which each region is drawn as a picture of its own (0: off)",
+                                         minimum=0, maximum=1, step=0.05, value=0, interactive=True, elem_id="RP_region_start" + eladd)
+            with gr.Accordion("V-Gate settings",open = False, elem_id="RP_vgate" + eladd):
+                gr.HTML(value = fhurl(VGATEURL, "V-Gate guide"))
+                with gr.Row():
+                    vgate_own = gr.Slider(label="Own strength", minimum=0.8, maximum=3.0, step=0.05, value=VGATE_OWN, interactive=True, elem_id="RP_vgate_own" + eladd)
+                    vgate_cross = gr.Slider(label="Cross strength", minimum=-3.5, maximum=1.0, step=0.05, value=VGATE_CROSS, interactive=True, elem_id="RP_vgate_cross" + eladd)
+                with gr.Row():
+                    vgate_field = gr.Dropdown(label="Border of the regions", choices=VGATE_FIELDS, value=VGATE_FIELD, interactive=True, elem_id="RP_vgate_field" + eladd)
+                    vgate_emphasis = gr.Checkbox(value=True, label="Apply (word:1.5) to the Values as well",interactive=True, elem_id="RP_vgate_emphasis" + eladd)
+
             # Tabbed modes.
             with gr.Tabs(elem_id="RP_mode" + eladd) as tabs:
                 rp_selected_tab = gr.State("Matrix") # State component to document current tab for gen.
@@ -360,7 +431,7 @@ class Script(modules.scripts.Script):
                     tab.select(fn = lambda tabnum = i: RPMODES[tabnum][0], inputs=[], outputs=[rp_selected_tab])
 
             # Hardcode expansion back to components for any specific events.
-            (mmode, ratios, maketemp, template, areasimg, flipper, thei, twid, overlay) = ltabp[0]
+            (mmode, ratios, maketemp, template, areasimg, flipper, thei, twid, overlay, layout_seed, layout_variation, shuffle, follow) = ltabp[0]
             (xmode, polymask, num, canvas_width, canvas_height, showmask, uploadmask) = ltabp[1]
             (pmode, threshold) = ltabp[2]
             
@@ -377,7 +448,7 @@ class Script(modules.scripts.Script):
                 lnter = gr.Textbox(label="LoRA in negative textencoder",value="0",interactive=True,elem_id="RP_ne_tenc_ratio_negative" + eladd,visible=True)
                 lnur = gr.Textbox(label="LoRA in negative U-net",value="0",interactive=True,elem_id="RP_ne_unet_ratio_negative" + eladd,visible=True)
             with gr.Row():
-                options = gr.CheckboxGroup(value=False, label="Options",choices=OPTIONLIST, interactive=True, elem_id="RP_options" + eladd)
+                options = gr.CheckboxGroup(value=[], label="Options",choices=OPTIONLIST, interactive=True, elem_id="RP_options" + eladd)
                 options_text = gr.Textbox(visible=False, value = "")
             mode = gr.Textbox(value = "Matrix",visible = False, elem_id="RP_divide_mode" + eladd)
 
@@ -390,8 +461,9 @@ class Script(modules.scripts.Script):
 
             def changetabs(mode):
                 modes = ["Matrix", "Mask", "Prompt"]
+                mode = mode.split(" ")[0] if mode else "" # see pasted_tab
                 if mode not in modes: mode = "Matrix"
-                return gr.Tabs.update(selected="t"+mode)
+                return getattr(gr.Tabs, "update", gr.update)(selected="t"+mode), mode # gone since Gradio 4
             
             def options_dealer(options_text):
                 if options_text == "No Options":
@@ -399,14 +471,14 @@ class Script(modules.scripts.Script):
                 else:
                     return [y for y in options_text.split(",")]
 
-            mode.change(fn = changetabs,inputs=[mode],outputs=[tabs])
+            mode.change(fn = changetabs,inputs=[mode],outputs=[tabs, rp_selected_tab])
             options_text.change(fn=options_dealer, inputs=[options_text], outputs=[options])
-            settings = [rp_selected_tab, mmode, xmode, pmode, ratios, baseratios, usebase, usecom, usencom, calcmode, options, lnter, lnur, threshold, polymask, lstop, lstop_hr, flipper]
+            settings = [rp_selected_tab, mmode, xmode, pmode, ratios, baseratios, usebase, usecom, usencom, calcmode, options, lnter, lnur, threshold, polymask, lstop, lstop_hr, flipper,
+                        enable_negpip, vgate_emphasis, vgate_own, vgate_cross, vgate_field, layout_seed, layout_variation, region_start]
         
         self.infotext_fields = [
                 (active, "RP Active"),
-                # (mode, "RP Divide mode"),
-                (mode, "RP Divide mode"),
+                (mode, pasted_tab),
                 (mmode, "RP Matrix submode"),
                 (xmode, "RP Mask submode"),
                 (pmode, "RP Prompt submode"),
@@ -422,7 +494,15 @@ class Script(modules.scripts.Script):
                 (threshold,"RP threshold"),
                 (lstop,"RP LoRA Stop Step"),
                 (lstop_hr,"RP LoRA Hires Stop Step"),
-                (flipper, "RP Flip")
+                (flipper, "RP Flip"),
+                (enable_negpip, "RP NegPiP"),
+                (vgate_emphasis, "RP V-Gate Emphasis"),
+                (vgate_own, "RP V-Gate Own"),
+                (vgate_cross, "RP V-Gate Cross"),
+                (vgate_field, "RP V-Gate Field"),
+                (layout_seed, "RP Layout Seed"),
+                (layout_variation, "RP Layout Variation"),
+                (region_start, "RP Region Start"),
         ]
 
         for _,name in self.infotext_fields:
@@ -440,29 +520,49 @@ class Script(modules.scripts.Script):
             # Gradio bug in components.postprocess, most likely.
             settings = [s["image"] if (isinstance(s,dict) and "image" in s) else s for s in settings]
             presets = loadpresets(filepath)
+            if select is None or not 0 <= select < len(presets):
+                return settings + [gr.update()]
             preset = presets[select]
             preset = loadblob(preset)
-            preset = [fmt(preset.get(k, vdef)) for (k,fmt,vdef) in PRESET_KEYS]
+            # what the preset does not know, such as a setting newer than it, stays None
+            preset = [(k, fmt, preset.get(k, vdef)) for (k,fmt,vdef) in PRESET_KEYS]
+            preset = [None if value is None and k != "polymask" else fmt(value) for (k,fmt,value) in preset]
             preset = preset[1:] # Remove name.
+            preset[0] = {"Vertical": "Rows", "Horizontal": "Columns"}.get(preset[0], preset[0]) # names of old presets
             preset = expand_components(preset)
             # Change nulls to original value.
             preset = [settings[i] if p is None else p for (i,p) in enumerate(preset)]
-            while  len(settings) >= len(preset):
-                    preset.append(0)
             # return [gr.update(value = pr) for pr in preset] # SBM Why update? Shouldn't regular return do the job? 
-            if preset[0] == "Vertical":preset[0] = "Rows"
-            if preset[0] == "Horizontal":preset[0] = "Columns"
-            return preset
+            return preset + [changetabs(preset[0])[0]]
 
-        maketemp.click(fn=makeimgtmp, inputs =[ratios,mmode,usecom,usebase,flipper,thei,twid,options,dummy_img,overlay],outputs = [areasimg,template])
-        applypresets.click(fn=setpreset, inputs = [availablepresets, *settings], outputs=settings)
+        def visualize(ratios, mmode, usecom, usebase, flipper, thei, twid, options, image, overlay, seed, variation, height, width, prompt):
+            if mmode != "Random":
+                return makeimgtmp(ratios, mmode, usecom, usebase, flipper, thei, twid, options, image, overlay)
+            picture, text, _ = blocks.preview(ratios, usecom, usebase, options, seed, variation, height, width, prompt, image, overlay)
+            return picture, gr.update(value = text)
+
+        def shuffled(ratios, mmode, *args):
+            picture, text, seed = blocks.preview(ratios, *args[:2], args[5], None, *args[9:13], args[6], args[7])
+            return picture, gr.update(value = text), seed
+
+        # the sliders of this tab stand in where the page has not been seen
+        page = getattr(self, "page", {})
+        shape = [ratios,mmode,usecom,usebase,flipper,thei,twid,options,dummy_img,overlay,layout_seed,layout_variation,
+                 page.get("height", thei),page.get("width", twid),page.get("prompt", template)]
+        maketemp.click(fn=visualize, inputs=shape, outputs = [areasimg,template])
+        shuffle.click(fn=shuffled, inputs=shape, outputs=[areasimg,template,layout_seed])
+        follow.click(fn=lambda: -1, inputs=[], outputs=[layout_seed])
+        applypresets.click(fn=setpreset, inputs = [availablepresets, *settings], outputs=[*settings, tabs])
         savesets.click(fn=savepresets, inputs = [presetname,*settings],outputs=availablepresets)
         
         return [active, dummy_false, rp_selected_tab, mmode, xmode, pmode, ratios, baseratios,
-                usebase, usecom, usencom, calcmode, options, lnter, lnur, threshold, polymask, lstop, lstop_hr, flipper]
+                usebase, usecom, usencom, calcmode, options, lnter, lnur, threshold, polymask, lstop, lstop_hr, flipper,
+                enable_negpip, vgate_emphasis, vgate_own, vgate_cross, vgate_field, layout_seed, layout_variation, region_start]
 
     def process(self, p, active, a_debug , rp_selected_tab, mmode, xmode, pmode, aratios, bratios,
-                usebase, usecom, usencom, calcmode, options, lnter, lnur, threshold, polymask, lstop, lstop_hr, flipper):
+                usebase, usecom, usencom, calcmode, options, lnter, lnur, threshold, polymask, lstop, lstop_hr, flipper,
+                enable_negpip = True, vgate_emphasis = True, vgate_own = VGATE_OWN, vgate_cross = VGATE_CROSS, vgate_field = VGATE_FIELD,
+                layout_seed = -1, layout_variation = blocks.VARIATION, region_start = 0):
         cleanup = getattr(self, "_rp_cleanup", None)
         if cleanup is not None:
             cleanup()
@@ -500,7 +600,7 @@ class Script(modules.scripts.Script):
             if IS_GRADIO_4:
                 composite = polymask.get("composite", None)
                 if composite is not None and isinstance(composite, np.ndarray) and not np.any(composite):  # すべて0なら False
-                    polymask = polymask.get("layers", None)[0]  # compositeが全ゼロ → layers を使う
+                    polymask = (polymask.get("layers", None) or [composite])[0]  # compositeが全ゼロ → layers を使う
                 else:
                     polymask = composite  # composite に値がある → composite を使う
             else:
@@ -528,8 +628,28 @@ class Script(modules.scripts.Script):
         else:
             diff = False
 
-        if not any(key in tprompt for key in ALLALLKEYS) or not active:
+        if not active:
             return unloader(self,p)
+
+        words = enable_negpip and any(has_negative_words(text) for text in p.all_prompts + p.all_negative_prompts + hires_prompts(p))
+        regions = any(key in tprompt for key in ALLALLKEYS)
+        if diff and calcmode == "V-Gate": calcmode = "Attention" # it works on the masks of Prompt mode
+        if calcmode != "V-Gate" and not diff and "Pro" in tabs2mode(rp_selected_tab, mmode, xmode, pmode) + ("Prompt" if KEYPROMPT in tprompt else ""):
+            # Prompt mode reads the attention maps of a U-Net. V-Gate has a way of its
+            # own to do that, which the DiT models can use as well
+            if regions and type(p.sd_model).__name__ in LLM_TE_MODELS and architecture(p.sd_model, forge):
+                print("Regional Prompter: Prompt mode runs through V-Gate on this model")
+                calcmode = "V-Gate"
+        if calcmode == "V-Gate" and architecture(p.sd_model, forge) is None:
+            print("Regional Prompter: V-Gate does not support this model, using Attention mode instead")
+            calcmode = "Attention"
+
+        if not regions:
+            weighted = calcmode == "V-Gate" and enable_negpip and vgate_emphasis and re.search(r":\s*-?[\d.]+\s*\)", tprompt)
+            if not words and not weighted:
+                return unloader(self,p)
+            if calcmode != "V-Gate":
+                return negpip_only(self, p, options)
 
         p.extra_generation_params.update({
             "RP Active":active,
@@ -550,16 +670,43 @@ class Script(modules.scripts.Script):
             "RP LoRA Stop Step":lstop,
             "RP LoRA Hires Stop Step":lstop_hr,
             "RP Flip": flipper,
+            "RP NegPiP": bool(enable_negpip),
         })
+        if calcmode == "V-Gate":
+            p.extra_generation_params.update({
+                "RP V-Gate Emphasis": bool(vgate_emphasis),
+                "RP V-Gate Own": vgate_own,
+                "RP V-Gate Cross": vgate_cross,
+                "RP V-Gate Field": vgate_field,
+            })
 
         savepresets("lastrun",rp_selected_tab, mmode, xmode, pmode, aratios,bratios,
-                     usebase, usecom, usencom, calcmode, options, lnter, lnur, threshold, polymask,lstop, lstop_hr, flipper)
+                     usebase, usecom, usencom, calcmode, options, lnter, lnur, threshold, polymask,lstop, lstop_hr, flipper,
+                     enable_negpip, vgate_emphasis, vgate_own, vgate_cross, vgate_field, layout_seed, layout_variation, region_start)
 
         if flipper:aratios = changecs(aratios)
 
         self.__init__(active, tabs2mode(rp_selected_tab, mmode, xmode, pmode) ,calcmode ,p.height, p.width, debug, debug2,
         usebase, usecom, usencom, p.batch_size, lstop, lstop_hr, diff = diff)
 
+        if self.dit_attn and self.dit_kind == "Anima":
+            p.extra_generation_params[ANIMA_PENALTY_INFO] = self.anima_penalty
+            p.extra_generation_params[ANIMA_END_INFO] = self.anima_end
+
+        if "Ran" in self.mode:
+            self.layouts = blocks.Layouts(p, layout_seed)
+            self.layout_seed, self.layout_variation = self.layouts.of_image(0), layout_variation
+            p.extra_generation_params["RP Layout Seed"] = self.layout_seed
+            p.extra_generation_params["RP Layout Variation"] = layout_variation
+
+        if neo: # 0 as well, for pasting it to switch it off
+            p.extra_generation_params["RP Region Start"] = region_start if self.start.begin(
+                p, region_start, flip = flip_prompt, keep_break = OPTBREAK in options,
+                keep_and = OPTAND in options and "Att" in calcmode and not self.dit_attn,
+                clean = remove_comments if OPTCOUT in options else None) else 0
+
+        self.owner = p
+        if enable_negpip: pause_negpip_extension(self, p)
         self.all_prompts = p.all_prompts.copy()
         self._rp_batch_cond_uncond = shared.opts.batch_cond_uncond if hasattr(shared.opts, "batch_cond_uncond") else shared.batch_cond_uncond
         generation_cleanup(self, p, unloader)
@@ -589,7 +736,19 @@ class Script(modules.scripts.Script):
                 self.hr_w = self.hr_w - self.hr_w % ATTNSCALE
     
         loraverchekcer(self)                                                  #check web-ui version
-        if OPTAND not in options: allchanger(p, "AND", KEYBRK)                                          #Change AND to BREAK
+
+        if calcmode == "V-Gate":
+            if KEYPROMPT in p.prompt and "Pro" not in self.mode: self.mode = "Prompt"
+            if OPTCOUT in options: commentouter(p)
+            return vgate_begin(self, p, SimpleNamespace(
+                ratios = aratios, base = bratios, threshold = str(threshold), mask = polymask, flip = flip_prompt, forge = forge,
+                negpip = bool(enable_negpip), emphasis = bool(vgate_emphasis), own = float(vgate_own), cross = float(vgate_cross), field = vgate_field))
+
+        # AND joins the regions in Latent mode and on the DiT models. In Attention mode
+        # it can stay what it is, composable diffusion, with all regions in every part
+        keep_and = OPTAND in options and "La" not in calcmode and not self.dit_attn
+        if OPTAND not in options or self.dit_attn: allchanger(p, "AND", KEYBRK)                         #Change AND to BREAK
+        if keep_and: split_and(self, p)
         if any(x in self.mode for x in ["Ver","Hor"]) and not self.optbreak:
             keyconverter(aratios, self.mode, usecom, usebase, p) #convert BREAKs to ADDROMM/ADDCOL/ADDROW
         bckeydealer(self, p)                                                      #detect COMM/BASE keys
@@ -603,6 +762,8 @@ class Script(modules.scripts.Script):
 
             elif any(x in self.mode for x in ["Ver","Hor","Ran"]):
                 matrixdealer(self, p, aratios, bratios, self.mode)
+                if self.layouts:
+                    self.layouts.source = SimpleNamespace(prompt=p.prompt, width=p.width, height=p.height), aratios, bratios
     
             ##### calcmode 
             if "Att" in calcmode:
@@ -622,6 +783,7 @@ class Script(modules.scripts.Script):
             self.ex = "Ex" in self.mode
             if not usebase : bratios = "0"
             hook_forwards(self, p)
+            if "La" in self.calc: lat.setup_blending(self)
             denoiserdealer(self, False)
 
         if OPTCOUT in options: commentouter(p)
@@ -630,8 +792,11 @@ class Script(modules.scripts.Script):
         keyreplacer(self, p)                                                      #replace all keys to BREAK
         blankdealer(self, p)                                               #add "_" if prompt of last region is blank
         commondealer(p, self.usecom, self.usencom, flip_prompt)          #add commom prompt to all region
-        if "La" in self.calc or self.dit_attn: allchanger(p, KEYBRK,"AND")      #replace BREAK to AND in Latent mode, and for the DiT models whose prompt is not chunked
-        self.region_lora = regional_loras(p.all_prompts, "AND" if "La" in self.calc or self.dit_attn else KEYBRK)
+        by_and = "La" in self.calc or self.dit_attn
+        if by_and: allchanger(p, KEYBRK,"AND")      #replace BREAK to AND in Latent mode, and for the DiT models whose prompt is not chunked
+        if self.is_llm_te: # the negative prompt is a single one there, and an LLM would read the AND
+            p.all_negative_prompts = [re.sub(r"\s*\bAND\b\s*", ", ", text) for text in p.all_negative_prompts]
+        self.region_lora = regional_loras(p.all_prompts, "AND" if by_and else KEYBRK)
         if forge and self.is_llm_te and self.region_lora:
             unsupported_loras(self, p, "regional LoRAs are not supported for this model. "
                               "Put the same global LoRA in every region (or use ADDCOMM).")
@@ -643,10 +808,25 @@ class Script(modules.scripts.Script):
                                   "regional LoRA switching or LoRA stop steps. Global LoRAs work with ADDCOMM "
                                   "in Attention and Latent modes.")
             setuploras(self)
-        if forge and not self.region_lora:
+
+        # ADDCOMM writes the LoRAs of the common prompt into every region, and the
+        # web-uis add up what they find more than once. The strength of each region is
+        # set by lora_namer in Latent mode, which has to see all of the tags
+        self.tagged_prompts = p.all_prompts.copy()
+        if "La" not in self.calc or not self.region_lora:
             p.all_prompts = [deduplicate_loras(prompt) for prompt in p.all_prompts]
+        elif not forge and not reforge:
+            p.all_prompts = [deduplicate_loras(prompt, by_name = True) for prompt in p.all_prompts]
+
+        if words:                                                                 #take (word:-1) out of the prompts
+            kind = model_kind(p.sd_model, forge)
+            if kind:
+                p.all_prompts, p.all_negative_prompts = self.words.collect(
+                    kind, p.all_prompts, p.all_negative_prompts, "AND" if by_and else KEYBRK, not by_and, self.and_counts)
+
         if tokendealer(self, p): return unloader(self,p)          #count tokens and calcrate target tokens
-        if self.optbreak: allchanger(p,KEYBRK_R,KEYBRK)
+        join_and(self, p)
+        allchanger(p,KEYBRK_R,KEYBRK)
         thresholddealer(self, p, threshold)                          #set threshold
         
         bratioprompt(self, bratios)
@@ -659,17 +839,22 @@ class Script(modules.scripts.Script):
 
     def before_process_batch(self, p, *args, **kwargs):
         if self.active:
-            self.current_prompts = kwargs["prompts"].copy()
+            batch = batch_slice(p, kwargs.get("batch_number", p.iteration))
+            self.current_prompts = self.tagged_prompts[batch] if self.tagged_prompts else kwargs["prompts"].copy()
             p.disable_extra_networks = False
 
     def process_before_every_sampling(self, p, *args, **kwargs):
         if self.active and forge and self.need_hook:
             hook_forwards(self, p)
+        hook_extras(self, p)
+        if self.active and self.start.prompts:
+            lat.hook_neo_cond_batch(self)
 
     def before_hr(self, p, active, _, rp_selected_tab, mmode, xmode, pmode, aratios, bratios,
-                      usebase, usecom, usencom, calcmode,nchangeand, lnter, lnur, threshold, polymask,lstop, lstop_hr, flipper):
+                      usebase, usecom, usencom, calcmode,nchangeand, lnter, lnur, threshold, polymask,lstop, lstop_hr, flipper, *args):
+        if self.active or self.words_only:
+            self.in_hr = self.words.hires = True
         if self.active:
-            self.in_hr = True
             if "La" in self.calc:
                 lora_namer(self, p, lnter, lnur)
                 self.log["before_hr"] = "passed"
@@ -680,22 +865,28 @@ class Script(modules.scripts.Script):
                     pass
 
     def process_batch(self, p, active, _, rp_selected_tab, mmode, xmode, pmode, aratios, bratios,
-                      usebase, usecom, usencom, calcmode,nchangeand, lnter, lnur, threshold, polymask,lstop, lstop_hr,flipper,**kwargs):
+                      usebase, usecom, usencom, calcmode,nchangeand, lnter, lnur, threshold, polymask,lstop, lstop_hr,flipper,*args,**kwargs):
         # print(kwargs["prompts"])
 
-        if self.active:
+        if self.active or self.words_only:
             resetpcache(p)
             self.in_hr = False
             self.xsize = 0
+            if self.layouts and "Ran" in self.mode: next_layout(self, p, p.iteration)
+            prepare_extras(self, p)
+
+        if self.words_only:
+            restore_prompts(self, p)
+
+        if self.active:
             # SBM Before_process_batch was added in feb-mar, adding fallback.
             if not hasattr(self,"current_prompts"):
                 self.current_prompts = kwargs["prompts"].copy()
 
             if self.debug : print(self.current_prompts)
 
-            p.all_prompts[p.iteration * p.batch_size:(p.iteration + 1) * p.batch_size] = self.all_prompts[p.iteration * p.batch_size:(p.iteration + 1) * p.batch_size]
-            p.all_negative_prompts[p.iteration * p.batch_size:(p.iteration + 1) * p.batch_size] = self.all_negative_prompts[p.iteration * p.batch_size:(p.iteration + 1) * p.batch_size]
-            if "Pro" in self.mode:
+            restore_prompts(self, p)
+            if "Pro" in self.mode and self.calc != "V-Gate":
                 reset_pmasks(self)
             if "La" in self.calc:
                 lora_namer(self, p, lnter, lnur)
@@ -713,12 +904,14 @@ class Script(modules.scripts.Script):
                 #escape reload loras in hires-fix
 
     def postprocess(self, p, processed, *args):
+        if self.active and self.layouts and "RP Layout Seed" in p.extra_generation_params:
+            p.extra_generation_params["RP Layout Seed"] = self.layouts.of_image(0) # params.txt is about the first image
         if self.active and not getattr(shared.cmd_opts,"no_prompt_history", False): 
             with open(os.path.join(paths.data_path, "params.txt"), "w", encoding="utf8") as file:
                 processedx = Processed(p, [], p.seed, "")
                 file.write(processedx.infotext(p, 0))
         
-        if "Pro" in self.mode and not fseti("hidepmask"):
+        if "Pro" in self.mode and self.calc != "V-Gate" and not fseti("hidepmask"):
             savepmasks(self, processed)
 
         if self.debug or self.debug2 : self.logger()
@@ -733,6 +926,8 @@ class Script(modules.scripts.Script):
         
     def hr_returner(self):
         #0: enabled only hires, 1: disabled in hires
+        if self.start.busy: # a region that is a picture of its own has no regions
+            return True
         #print(self.in_hr,self.hiresacts,self.hiresacts[1] if self.in_hr else self.hiresacts[0])
         if self.in_hr:
             return self.hiresacts[1]
@@ -753,8 +948,13 @@ def unloader(self,p):
     cleanup = getattr(self, "_rp_cleanup", None)
     if cleanup is not None:
         return cleanup()
+    resume_negpip_extension(self)
     try:
-        if self.hooked:
+        self.vgate.unload()
+        self.words.unload()
+        self.rowmap.clear()
+        self._extra_root = None
+        if self.hooked or lat.nactive:
             hook_forwards(self, p, remove=True)
     finally:
         try:
@@ -768,6 +968,218 @@ def unloader(self,p):
                 else:
                     shared.batch_cond_uncond = saved_batch
 
+
+############################################################
+##### NegPiP and V-Gate
+
+def next_layout(self, p, number):
+    """Random divides every image anew. The infotexts of a batch are written at its end,
+    and the web-uis take the one for the image out of a list."""
+    seeds = self.layouts.of_batch(number)
+    p.extra_generation_params["RP Layout Seed"] = seeds if len(seeds) > 1 else seeds[0]
+    blocks.lay_out_batch(self, seeds)
+    self.filters, self.filtershw = [], None
+    self.dit_maskcache = self.dit_jointcache = self.dit_animacache = None
+
+def batch_slice(p, number):
+    return slice(number * p.batch_size, (number + 1) * p.batch_size)
+
+def hires_prompts(p):
+    if not getattr(p, "enable_hr", False):
+        return []
+    return list(getattr(p, "all_hr_prompts", None) or []) + list(getattr(p, "all_hr_negative_prompts", None) or [])
+
+def restore_prompts(self, p):
+    """The infotext is to show what the user wrote. By now the web-ui has taken its copy
+    of the rewritten prompts."""
+    batch = batch_slice(p, p.iteration)
+    p.all_prompts[batch] = self.all_prompts[batch]
+    p.all_negative_prompts[batch] = self.all_negative_prompts[batch]
+
+def set_hires_prompts(p, positives, negatives):
+    if getattr(p, "enable_hr", False):
+        p.all_hr_prompts, p.all_hr_negative_prompts = list(positives), list(negatives)
+
+def begin_without_regions(self, p, active):
+    """What V-Gate and NegPiP on its own need of the state that regions set up."""
+    self.active = active
+    self.batch_size = p.batch_size
+    self.all_prompts, self.all_negative_prompts = p.all_prompts.copy(), p.all_negative_prompts.copy()
+    if not hasattr(self, "_rp_batch_cond_uncond"):
+        self._rp_batch_cond_uncond = shared.opts.batch_cond_uncond if hasattr(shared.opts, "batch_cond_uncond") else shared.batch_cond_uncond
+    if getattr(self, "_rp_cleanup", None) is None:
+        generation_cleanup(self, p, unloader)
+    denoiserdealer(self, True)
+
+def negpip_extensions(p):
+    runner = getattr(p, "scripts", None)
+    return [script for script in getattr(runner, "alwayson_scripts", None) or []
+            if os.path.basename(getattr(script, "filename", None) or "") == "negpip.py"]
+
+def pause_negpip_extension(self, p):
+    """NegPiP is done here, so the extension of that name has to stay out of this
+    generation. Two of them would take the same word away twice, or take out each
+    other's hooks.
+
+    Its checkbox is left alone. The extension ignores it while its panel is hidden, and
+    ADetailer hands a copy of it to the pass over the faces, which Regional Prompter has
+    no part in and where the extension still has to do the work. So its process_batch is
+    skipped instead, for this processing only."""
+    resume_negpip_extension(self)
+    if model_kind(p.sd_model, forge) is None:
+        return # the words are left in the prompt here, so it may try
+
+    for script in negpip_extensions(p):
+        def process_batch(current, *args, _script = script, _original = script.process_batch, **kwargs):
+            if current is not p:
+                return _original(current, *args, **kwargs)
+            # what an earlier generation left behind goes as well
+            _script.postprocess(current, None)
+            _script.active = False
+            _script.conds = _script.unconds = None
+
+        self._paused_negpip.append((script, process_batch))
+        script.process_batch = process_batch
+
+def resume_negpip_extension(self):
+    for script, installed in getattr(self, "_paused_negpip", []):
+        if script.__dict__.get("process_batch") is installed:
+            del script.process_batch
+    self._paused_negpip = []
+
+def negpip_only(self, p, options):
+    """The prompt has no regions but words to take away from the whole picture."""
+    unloader(self, p)
+    kind = model_kind(p.sd_model, forge)
+    if kind is None:
+        print("Regional Prompter: NegPiP does not support this model")
+        return
+    begin_without_regions(self, p, False)
+    self.owner = p
+    pause_negpip_extension(self, p)
+    self.words_only = True
+    self.hiresacts = [OPTAHIRES in options, OPTDHIRES in options]
+
+    same = getattr(p, "all_hr_prompts", None) == p.all_prompts and getattr(p, "all_hr_negative_prompts", None) == p.all_negative_prompts
+    p.all_prompts, p.all_negative_prompts = self.words.collect(kind, p.all_prompts, p.all_negative_prompts)
+    if same:
+        set_hires_prompts(p, p.all_prompts, p.all_negative_prompts)
+    elif getattr(p, "enable_hr", False):
+        if not self.words.found: # they are in the prompt of the hires pass only
+            blank = [[""] for _ in p.all_prompts]
+            self.words.kind, self.words.sources = kind, {True: blank, False: blank}
+        set_hires_prompts(p, *self.words.collect_hires(list(p.all_hr_prompts), list(p.all_hr_negative_prompts)))
+    p.extra_generation_params.update({"RP Active": True, "RP NegPiP": True})
+    print("Regional Prompter: no regions in the prompt, NegPiP only")
+
+def vgate_begin(self, p, settings):
+    begin_without_regions(self, p, True)
+    p.all_prompts, p.all_negative_prompts = self.vgate.begin(
+        self, architecture(p.sd_model, forge), p.all_prompts, p.all_negative_prompts, settings)
+    p.prompt, p.negative_prompt = p.all_prompts[0], p.all_negative_prompts[0]
+    set_hires_prompts(p, p.all_prompts, p.all_negative_prompts)
+    self.used_prompt = p.all_prompts[0]
+
+def prepare_extras(self, p):
+    """Once the LoRAs of the batch are loaded and before the prompts are encoded."""
+    start, hires = p.iteration * p.batch_size, getattr(p, "enable_hr", False)
+    lat.regioner.paused = True # these are not the prompt of a region
+    try:
+        if self.vgate.arch:
+            if not self.vgate.prepare(self, p, start, p.batch_size, hires):
+                print("Regional Prompter: V-Gate found nothing to do in this prompt")
+            if hires: p.hr_prompts = list(p.prompts)
+        if self.words.found:
+            tokenizer = get_tokenize_line(self, p)
+            self.words.prepare(p, start, p.batch_size, lambda text: tokenizer(text)[1], hires)
+        if self.active:
+            self.start.prepare(self, p, start, p.batch_size)
+    finally:
+        lat.regioner.paused = False
+    self._extra_root = None # another extension may have taken the hooks out since the last batch
+    hook_extras(self, p)
+
+def hook_extras(self, p):
+    """The hooks beyond those of the regions. The model may have been replaced since,
+    by a refiner or by another checkpoint for the hires pass."""
+    if not (self.vgate.active or self.words.found):
+        return
+    root = diffusion_model(p.sd_model, forge)
+    if root is None or getattr(self, "_extra_root", None) is root:
+        return
+    self._extra_root = root
+    self.words.unhook()
+    self.vgate.uninstall()
+    if self.vgate.active:
+        if architecture(p.sd_model, forge) == self.vgate.arch:
+            self.vgate.install(self, root, self.rowmap)
+        return
+    if self.words.kind != model_kind(p.sd_model, forge):
+        return
+    if self.words.kind == "UNet":
+        # main_forward takes care of it where the regions have the cross attention
+        if not self.hooked:
+            self.words.hook_unet(root, self.rowmap)
+    else:
+        self.words.hook_dit(root)
+        lat.hook_neo_cond_batch(self)
+
+############################################################
+##### AND inside of a region, in Attention mode
+
+RE_AND = re.compile(r"\bAND\b")
+RE_WEIGHT = re.compile(r"\s*:\s*([-+]?(?:\d+\.?\d*|\.\d+))\s*$")
+
+def and_parts(prompt, keys):
+    """A prompt with composable diffusion as [(prompt with all regions, weight), ...].
+
+    AND may join prompts that each have all regions already. More often it is written
+    inside of one region or of the common prompt, "a AND b ADDCOMM c ADDCOL d", where
+    the web-ui would cut the prompt in two at that point and leave neither half with
+    the regions it needs. It then means "a ADDCOMM c ADDCOL d AND b ADDCOMM c ADDCOL d"."""
+    splitter = re.compile("(" + "|".join(keys) + ")")
+    parts = RE_AND.split(prompt)
+    if len(parts) < 2:
+        return [(prompt, None)]
+
+    def weight_of(text):
+        found = RE_WEIGHT.search(text)
+        return (text[:found.start()], found.group(1)) if found else (text, None)
+
+    found = {tuple(splitter.findall(part)) for part in parts}
+    if len(found) == 1 and found != {()}:
+        return [weight_of(part) for part in parts]
+
+    sections = splitter.split(prompt)
+    choices = [[weight_of(part) for part in RE_AND.split(section)] if i % 2 == 0 else [(section, None)]
+               for i, section in enumerate(sections)]
+    out = []
+    for k in range(max(len(choice) for choice in choices)):
+        picked = [choice[min(k, len(choice) - 1)] for choice in choices]
+        out.append(("".join(text for text, _ in picked), next((weight for _, weight in picked if weight), None)))
+    return out
+
+def split_and(self, p):
+    """Let the rest of process see every part as a prompt of its own."""
+    keys = [key for key in ALLKEYS + [KEYBRK] if not (key == KEYBRK and self.optbreak)]
+    parts = [and_parts(prompt, keys) for prompt in p.all_prompts]
+    if all(len(one) == 1 for one in parts):
+        return
+    self.and_counts = [len(one) for one in parts]
+    self.and_weights = [weight for one in parts for _, weight in one]
+    p.all_prompts = [text for one in parts for text, _ in one]
+    p.prompt = p.all_prompts[0]
+
+def join_and(self, p):
+    if self.and_counts is None:
+        return
+    parts = [text if weight is None else f"{text} :{weight}" for text, weight in zip(p.all_prompts, self.and_weights)]
+    joined, at = [], 0
+    for count in self.and_counts:
+        joined.append(" AND ".join(parts[at:at + count]))
+        at += count
+    p.all_prompts = joined
+    p.prompt = joined[0]
 
 def denoiserdealer(self, only_r):
     if not hasattr(self,"dr_callbacks"):
@@ -809,6 +1221,7 @@ def commondealer(p, usecom, usencom, flip):
 
     def comadder(prompt):
         ppl = prompt.split(KEYBRK)
+        if len(ppl) < 2: return prompt # nothing to share, and nothing to share it with
         for i in range(len(ppl)):
             if i == 0:
                 continue
@@ -831,20 +1244,20 @@ def commondealer(p, usecom, usencom, flip):
         p.all_negative_prompts = all_negative_prompts
         p.negative_prompt = all_negative_prompts[0]
 
+def remove_comments(text):
+    lines = text.split("\n")
+    processed_lines = []
+    for line in lines:
+        comment_index = line.find("#")
+        if comment_index != -1:
+            processed_lines.append(line[:comment_index].strip())
+        else:
+            processed_lines.append(line.strip())
+    return "\n".join(line for line in processed_lines if line)
+
 def commentouter(p):
     all_prompts = []
     all_negative_prompts = []
-
-    def remove_comments(text):
-        lines = text.split("\n")
-        processed_lines = []
-        for line in lines:
-            comment_index = line.find("#")
-            if comment_index != -1:
-                processed_lines.append(line[:comment_index].strip())
-            else:
-                processed_lines.append(line.strip())
-        return "\n".join(line for line in processed_lines if line)
 
     for pr in p.all_prompts:
         all_prompts.append(remove_comments(pr))
@@ -863,12 +1276,14 @@ def hrdealer(p):
     p.all_hr_negative_prompts = p.all_negative_prompts
 
 def allchanger(p, a, b):
-    p.prompt = p.prompt.replace(a, b)
+    # as a word of its own: STANDING has an AND in it too
+    change = lambda text: re.sub(rf"\b{a}\b", b, text)
+    p.prompt = change(p.prompt)
     for i in lange(p.all_prompts):
-        p.all_prompts[i] = p.all_prompts[i].replace(a, b)
-    p.negative_prompt = p.negative_prompt.replace(a, b)
+        p.all_prompts[i] = change(p.all_prompts[i])
+    p.negative_prompt = change(p.negative_prompt)
     for i in lange(p.all_negative_prompts):
-        p.all_negative_prompts[i] = p.all_negative_prompts[i].replace(a, b)
+        p.all_negative_prompts[i] = change(p.all_negative_prompts[i])
 
 def get_tokenize_line(self, p):
     """The name of the text processing engine depends on the architecture: Forge
@@ -918,6 +1333,41 @@ def get_tokenize_line(self, p):
     return call
 
 
+def align_chunks(prompts, tokenizer, steps):
+    """The [first chunk, end] of every region, the same for all of these prompts.
+
+    The regions are cut out of the encoded prompt by the number of their chunks. In a
+    batch whose prompts differ, as Dynamic Prompts makes them, a region can be a chunk
+    longer in one image than in the next, and every region after it was then read one
+    chunk too early or too late (#403). Fill up the shorter ones with empty chunks."""
+    cut = [prompt.split(KEYBRK) for prompt in prompts]
+    sizes = {}
+
+    def chunks(text):
+        if text not in sizes:
+            text_only, _ = extra_networks.parse_prompt(text)
+            scheduled = prompt_parser.get_learned_conditioning_prompt_schedules([text_only], steps)[0][0][1]
+            made, count = tokenizer(scheduled.replace(KEYBRK_R, KEYBRK))
+            # 75 tokens fill one chunk and do not start another
+            sizes[text] = len(made) if hasattr(made, "__len__") and len(made) else count // TOKENS + 1
+        return sizes[text]
+
+    most = max(len(regions) for regions in cut)
+    for regions in cut:
+        regions += [regions[-1]] * (most - len(regions))
+    widths = [max(chunks(regions[i]) for regions in cut) for i in range(most)]
+    for n, regions in enumerate(cut):
+        filled = [text + f" {KEYBRK_R} " * (widths[i] - chunks(text)) for i, text in enumerate(regions)]
+        if filled != prompts[n].split(KEYBRK):
+            prompts[n] = KEYBRK.join(filled)
+
+    spans, at = [], 0
+    for width in widths:
+        spans.append([at, at + width])
+        at += width
+    return spans
+
+
 def tokendealer(self, p):
     seps = "AND" if "La" in self.calc or self.dit_attn else KEYBRK
     self.seps = seps
@@ -933,12 +1383,6 @@ def tokendealer(self, p):
     eqb = len(ppl) == len(npl)
     targets =[p.split(",")[-1] for p in ppl[1:]]
     pt, nt, ppt, pnt, tt = [], [], [], [], []
-
-    if self.optbreak:
-        p.all_prompts[0] = p.all_prompts[0].replace(KEYBRK_R, KEYBRK)
-        p.all_negative_prompts[0] = p.all_negative_prompts[0].replace(KEYBRK_R, KEYBRK)
-
-    padd = 0
 
     tokenizer = get_tokenize_line(self, p)
 
@@ -958,11 +1402,13 @@ def tokendealer(self, p):
         self.eq = eqb
         return False
 
-    for pp in ppl:
-        tokens, tokensnum = tokenizer(pp)
-        pt.append([padd, tokensnum // TOKENS + 1 + padd])
-        ppt.append(tokensnum)
-        padd = tokensnum // TOKENS + 1 + padd
+    if "La" in self.calc: # every region is a conditioning of its own
+        pt, nt = [[i, i + 1] for i in range(len(ppl))], [[0, 1]]
+    else:
+        pt = align_chunks(p.all_prompts, tokenizer, p.steps)
+        nt = align_chunks(p.all_negative_prompts, tokenizer, p.steps)
+    ppt = [tokenizer(pp)[1] for pp in ppl]
+    pnt = [tokenizer(np)[1] for np in npl]
 
     if "Pro" in self.mode:
         for target in targets:
@@ -974,19 +1420,11 @@ def tokendealer(self, p):
             while ttokens[0].tokens[i] != 49407:
                 for (j, maintok) in enumerate(ptokens): # SBM Long prompt.
                     if ttokens[0].tokens[i] in maintok.tokens:
-                        tlist.append(maintok.tokens.index(ttokens[0].tokens[i]) + 75 * j)
+                        tlist.append(maintok.tokens.index(ttokens[0].tokens[i]) + len(maintok.tokens) * j)
                 i += 1
             if tlist != [] : tt.append(tlist)
 
-    paddp = padd
-    padd = 0
-    for np in npl:
-        _, tokensnum = tokenizer(np)
-        nt.append([padd, tokensnum // TOKENS + 1 + padd])
-        pnt.append(tokensnum)
-        padd = tokensnum // TOKENS + 1 + padd
-
-    self.eq = paddp == padd and eqb
+    self.eq = pt == nt
 
     self.pt = pt
     self.nt = nt
@@ -1017,9 +1455,10 @@ def bratioprompt(self, bratios):
 
 def neighbor(self,p):
     from modules.scripts import scripts_txt2img
-    for script in scripts_txt2img.alwayson_scripts:
-        if "negpip.py" in script.filename:
-            self.negpip = script
+    # Also while it is paused: it has no words then, except in the pass of ADetailer,
+    # where it leaves the cross attention to the hooks of the regions
+    for script in negpip_extensions(p):
+        self.negpip = script
 
     for script in scripts_txt2img.selectable_scripts:
         if "rps.py" in script.filename:
@@ -1127,6 +1566,17 @@ PRESET_KEYS = [
 ("lnur", fjstr, "0") ,
 ("threshold", fjstr, "0") ,
 ("polymask", fjmask, "") , # Mask has special corrections and logging.
+("lstop", fjstr, None) ,
+("lstop_hr", fjstr, None) ,
+("flipper", fjbool, None) ,
+("negpip", fjbool, None) ,
+("vgate_emphasis", fjbool, None) ,
+("vgate_own", fjbool, None) ,
+("vgate_cross", fjbool, None) ,
+("vgate_field", fjstr, None) ,
+("layout_seed", fjbool, None) ,
+("layout_variation", fjbool, None) ,
+("region_start", fjbool, None) ,
 ]
 # (json_name,blob_class)
 # Handles save + lazy load of blob data outside of presets.
@@ -1195,15 +1645,21 @@ def savepresets(*settings):
                     written = True
             if not written:
                 presets.append(pr)
-        with open(filepath, mode='w', encoding="utf-8") as f:
-            # json.dump(json.dumps(presets), f, indent = 2)
-            json.dump(presets, f, indent = 2)
+        writepresets(filepath, presets)
     except Exception as e:
         print(e)
 
     presets = loadpresets(filepath)
     presets = LPRESET.update(presets)
     return gr.update(choices=presets)
+
+def writepresets(filepath, presets):
+    """Every generation saves its settings as "lastrun". Write to a new file first, so
+    that being closed in the middle of it does not cost all the other presets."""
+    text = json.dumps(presets, indent = 2)
+    with open(filepath + ".tmp", mode='w', encoding="utf-8") as f:
+        f.write(text)
+    os.replace(filepath + ".tmp", filepath)
 
 def presetfallback():
     """Swaps main json dir to alt if exists, attempts reload.
@@ -1243,15 +1699,17 @@ def initpresets(filepath):
     lpr = PRESETSDEF
     # if not os.path.isfile(filepath):
     try:
-        with open(filepath, mode='w', encoding="utf-8") as f:
-            lprj = []
-            for pr in lpr:
-                plen = min(len(PRESET_KEYS), len(pr)) # Future setting additions ignored.
-                prj = {PRESET_KEYS[i][0]:pr[i] for i in range(plen)}
-                lprj.append(prj)
-            #json.dump(json.dumps(lprj), f, indent = 2)
-            json.dump(lprj, f, indent = 2)
-            return lprj
+        lprj = []
+        for pr in lpr:
+            plen = min(len(PRESET_KEYS), len(pr)) # Future setting additions ignored.
+            prj = {PRESET_KEYS[i][0]:pr[i] for i in range(plen)}
+            lprj.append(prj)
+        if os.path.isfile(filepath):
+            # It cannot be read, but whoever saved presets in it may still repair it
+            os.replace(filepath, filepath + ".broken")
+            print(f"The old preset file was kept as {filepath}.broken")
+        writepresets(filepath, lprj)
+        return lprj
     except Exception as e:
         return presetfallback()
 
@@ -1268,10 +1726,33 @@ EXTSETS = [
 (OPT_RP_DISABLE_IMAGE_EDITOR, "Disable ImageEditor", "check", dict()),
 (USE_OLD_ACTIVE, "Use old active check box", "check", dict()),
 ]
+if neo:
+    EXTSETS.append((ANIMA_PENALTY, "Anima, Attention mode: penalty on the self attention between regions "
+                    "(0: right number of people, -0.6: regions of different mood or background stay apart)", "slider",
+                    dict(minimum = -2, maximum = 0, step = 0.05, vdef = att.ANIMA_SELF_PENALTY, infotext = ANIMA_PENALTY_INFO)))
+    EXTSETS.append((ANIMA_END, "Anima, Attention mode: share of the steps in which the regions are held apart "
+                    "(0.35: they blend into one picture, 1: they stay apart to the end)", "slider",
+                    dict(minimum = 0, maximum = 1, step = 0.05, vdef = att.ANIMA_END, infotext = ANIMA_END_INFO)))
 # Dynamically constructed list of default values, because shared doesn't allocate a value automatically.
 # (id: def)
 DEXTSETV = dict()
 fseti = lambda x: shared.opts.data.get(EXTKEY + "_" + x, DEXTSETV[x])
+
+def anima_penalty():
+    """How much Anima's self attention is held back across regions, 0 or below."""
+    value = shared.opts.data.get(EXTKEY + "_" + ANIMA_PENALTY, att.ANIMA_SELF_PENALTY)
+    try:
+        return min(float(value), 0.0)
+    except (TypeError, ValueError):
+        return att.ANIMA_SELF_PENALTY
+
+def anima_end():
+    """The share of the steps in which the regions of Anima are held apart, 0 to 1."""
+    value = shared.opts.data.get(EXTKEY + "_" + ANIMA_END, att.ANIMA_END)
+    try:
+        return min(max(float(value), 0.0), 1.0)
+    except (TypeError, ValueError):
+        return att.ANIMA_END
 
 class Setting_Component():
     """Creates gradio components with some standard req values.
@@ -1280,10 +1761,11 @@ class Setting_Component():
     Default value and specific type settings can be overridden. 
     """
     section = (EXTKEY, EXTNAME)
-    def __init__(self, cid, clabel, ctyp, vdef = None, **kwargs):
+    def __init__(self, cid, clabel, ctyp, vdef = None, infotext = None, **kwargs):
         self.cid = EXTKEY + "_" + cid
         self.clabel = clabel
         self.ctyp = ctyp
+        self.infotext = infotext
         method = getattr(self, self.ctyp)
         method(**kwargs)
         if vdef is not None:
@@ -1324,6 +1806,7 @@ def ext_on_ui_settings():
     for (cid, clabel, ctyp, kwargs) in EXTSETS:
         comp = Setting_Component(cid, clabel, ctyp, **kwargs)
         opt = comp.get()
+        if comp.infotext: opt[1].infotext = comp.infotext # pasting the picture's parameters restores it
         shared.opts.add_option(*opt)
         DEXTSETV[cid] = comp.vdef
 
@@ -1430,7 +1913,8 @@ class InputAccordionImpl(gr.Checkbox):
     # the element id has to be unique across every extension that ships this
     # accordion. The shared counter with a per extension offset this used to have
     # collided with LoRA Block Weight, whose accordion is built more than twice, and
-    # the javascript then wired the checkbox of one to the accordion of the other
+    # the javascript then wired the checkbox of one to the accordion of the other.
+    # V-Gate Regional uses "rp", so ticking its panel switched this one on instead
     global_index = 0
 
     @wraps(gr.Checkbox.__init__)
@@ -1441,7 +1925,7 @@ class InputAccordionImpl(gr.Checkbox):
 
         self.accordion_id = kwargs.get('elem_id')
         if self.accordion_id is None:
-            self.accordion_id = f"input-accordion-m-rp-{InputAccordionImpl.global_index}"
+            self.accordion_id = f"input-accordion-m-regional-prompter-{InputAccordionImpl.global_index}"
             InputAccordionImpl.global_index += 1
 
         kwargs_checkbox = {

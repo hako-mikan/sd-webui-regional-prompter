@@ -37,6 +37,11 @@ patcher appends patches, so repeated tags can accumulate strength as well as
 cause redundant file reads. The global path now passes each identical tag once.
 Different adapters and different tag arguments are not combined.
 
+Since 2026.12.29 this holds in Attention mode even when a region has a LoRA of its
+own (#422), and on A1111 and reForge, whose loaders add up repeated tags as well. In
+Latent mode on A1111 each adapter is loaded once by name, and `LoRARegioner` reads the
+strengths of the regions from the prompts as they were before that.
+
 `Pos tokens: [0, ...]` is an intentional placeholder in the LLM-encoder branch
 of `tokendealer`. Those models use separate conditionings rather than CLIP chunk
 spans. It does not indicate empty text or a LoRA activation failure.
@@ -78,36 +83,7 @@ Inactive/global-only runs do not clear the host's loaded LoRA list or overwrite
 its functional/online settings. Existing GGUF/low-bit and regional strength
 restoration fixes from #400/#409 are retained.
 
-## Automated tests
-
-```
-python -m pip install -r tests/requirements.txt
-python -m pytest -q
-python -m compileall -q scripts tests
-```
-
-The tests import the real extension with lightweight host doubles. No PyTorch,
-GPU, diffusion checkpoint or network access is required. They cover global
-Attention/Latent paths, multiple/shared adapters, missing old APIs, native return
-contracts and exceptions, supported regional switching, separate TE/U-Net
-weights, unsupported patch layouts, disabled runs, repeated hook installation,
-exception/reload cleanup, model switches, online/functional/batch settings and
-NumPy uint8 preview colors. CI runs on Python 3.10, 3.11 and 3.13.
-
-## Optional real inference
-
-Start WebUI with `--nowebui --port 7862` using an isolated copy of its settings.
-Choose a compatible checkpoint, text encoder, VAE and LoRA. Then run:
-
-```
-python tests/verify_lora_api.py --url http://127.0.0.1:7862 --lora YOUR_LORA --second-lora ANOTHER_LORA --output OUTPUT_DIRECTORY
-```
-
-The optional script saves all requests, metadata, PNGs and a summary. It uses
-seed 123456789, Euler, Simple scheduler, 8 steps, CFG 4, 640x384 and batch size 1
-as an interface smoke test. It checks on/off image differences, exact repeated
-outputs in Attention/Latent, and unchanged native LoRA output before/after RP.
-Inspect the server logs too: the script cannot detect every error WebUI catches.
+## Validation
 
 Local validation used Windows, Neo 398279fe, PyTorch 2.10.0+cu130 and an RTX 4080
 SUPER. Anima-2.9B-preview-v1 int8 convrot, Qwen3 0.6B and Qwen Image VAE were
@@ -121,14 +97,14 @@ These image comparisons establish an inference effect and repeatability, not
 style quality, an exact five-person composition or complete regional isolation.
 Low-step smoke images must not be presented as visual acceptance tests. Actual
 A1111, Forge, reForge, SD1.5, SDXL, Z-Image, GGUF, fp8 and other DiT checkpoint
-runs remain unverified; the host-double tests are not a substitute for them.
+runs remain unverified.
 
 A separate 24-step, 1280x768 clothed group-portrait comparison did not achieve
 the requested five people: the regional run produced seven, both with and
 without LoRA. The unmodified upstream 9d6c1f4 reproduced the same no-LoRA image
 **pixel for pixel**, so this is an existing composition limitation in this test,
-not a demonstrated regression from the loader fix. Five-region masks and prompt
-parsing are tested, but exact character count is not claimed as validated.
+not a demonstrated regression from the loader fix. Exact character count is not
+claimed as validated.
 
 The isolated unmodified upstream was also run in Latent mode followed by
 Attention with LoRA. Its console reproduced both the missing

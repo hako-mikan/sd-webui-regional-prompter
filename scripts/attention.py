@@ -9,6 +9,8 @@ from inspect import isfunction
 from torch import nn, einsum
 from einops import rearrange, repeat
 
+from scripts.rows import groups
+from scripts.blocks import areas_of, varied
 from modules import launch_utils
 forge = launch_utils.git_tag()[0:2] == "f2" or launch_utils.git_tag().split(" ")[0] == "neo"
 reforge = launch_utils.git_tag()[0:2] == "f1" or launch_utils.git_tag().split(" ")[0] == "classic"
@@ -29,20 +31,19 @@ def default(val, d):
         return val
     return d() if isfunction(d) else d
 
-def main_forward(module,x,context,mask,divide,isvanilla = False,userpp = False,tokens=[],width = 64,height = 64,step = 0, is_sdxl = False, negpip = None, inhr = None):
+def main_forward(module,x,context,mask,userpp = False,tokens=[],width = 64,height = 64,step = 0, is_sdxl = False, negpip = None, inhr = None):
     
     # Forward.
 
     if negpip:
         conds, contokens = negpip
+        conds = conds.to(context)
+        if conds.shape[0] != context.shape[0]:
+            conds = conds[:1].expand(context.shape[0], *conds.shape[1:])
         context = torch.cat((context,conds),1)
         context = context.to(x.dtype)
 
     h = module.heads
-    if isvanilla: # SBM Ddim / plms have the context split ahead along with x.
-        pass
-    else: # SBM I think divide may be redundant.
-        h = h // divide
 
     q = module.to_q(x)
 
@@ -131,21 +132,20 @@ def main_forward(module,x,context,mask,divide,isvanilla = False,userpp = False,t
 
 DIT_ATTENTION_MODELS = ("Krea2", "ZImage", "Anima", "MOSSImage")
 
-# Which axis of the conditioning the prompt's tokens run along, so the regions
-# can be joined into one context. Anima carries a singleton axis in front of it.
-DIT_TEXT_AXIS = {"Krea2": 1, "ZImage": 1, "Anima": 2, "MOSSImage": 1}
-
 PAD = -1  # a token no region owns, which everything may see
 DIT_MAX_PAD = 256  # the most padding either model rounds a sequence up by
 
 # Region number per text token of the joined context, set by latent.py for the
 # pass about to run. None means "leave the model alone".
 neo_owner = None
+# Where the NegPiP words are among those tokens, [(start, end), ...]
+neo_words = []
 
 
-def set_neo_context(owner):
-    global neo_owner
+def set_neo_context(owner, words=()):
+    global neo_owner, neo_words
     neo_owner = owner
+    neo_words = list(words)
 
 
 def dit_grid(self, tokens):
@@ -174,11 +174,12 @@ def dit_grid(self, tokens):
     return best[0], best[1], pad
 
 
-def dit_masks(self, tokens):
+def dit_masks(self, tokens, image=0):
     """The region masks laid onto that grid, one (1, tokens, 1) tensor per region
     in the order the prompt lists them."""
     cache = getattr(self, "dit_maskcache", None)
-    if cache is not None and cache[0] == tokens:
+    key = (tokens, image)
+    if cache is not None and cache[0] == key:
         return cache[1]
 
     grid = dit_grid(self, tokens)
@@ -189,20 +190,20 @@ def dit_masks(self, tokens):
     import scripts.latent as lat
 
     if "Ran" in self.mode:
-        sors = [self.ranbase] + self.ransors if self.usebase else list(self.ransors)
+        sors = areas_of(self, image)
         filters = sors if sors[0].shape[-2:] == (dsh, dsw) else lat.hrchange(sors, dsh, dsw)
     else:
         masks = (self.regmasks, self.regbase) if "Mask" in self.mode else self.aratios
         filters = lat.makefilters(1, dsh, dsw, masks, self.mode, self.usebase, self.bratios, "Mas" in self.mode)
 
     filters = [f.reshape(1, -1, 1) for f in filters]
-    self.dit_maskcache = (tokens, filters)
+    self.dit_maskcache = (key, filters)
     return filters
 
 
-def dit_owners(self, tokens):
+def dit_owners(self, tokens, image=0):
     """Which region each image token falls in, padding included."""
-    masks = dit_masks(self, tokens)
+    masks = dit_masks(self, tokens, image)
     if masks is None:
         return None
     grid = dit_grid(self, tokens)
@@ -225,6 +226,12 @@ def text_owners(self, length):
     return owner
 
 
+def owner_key():
+    """Which regions the joined context has, by how many tokens each brought. Two
+    contexts of the same length can still be divided differently."""
+    return None if neo_owner is None else tuple(torch.bincount(neo_owner).tolist())
+
+
 def mask_of(owner, is_img):
     same = owner[:, None] == owner[None, :]
     free = (owner == PAD)
@@ -238,7 +245,8 @@ def dit_text_mask(self, txtlen, device):
     """For the passes the models make over the prompt alone, before the image
     joins it: keep each region to itself so they are not blended back together."""
     cache = getattr(self, "dit_textcache", None)
-    if cache is not None and cache[0] == txtlen:
+    key = (txtlen, owner_key())
+    if cache is not None and cache[0] == key:
         return cache[1]
 
     owner = text_owners(self, txtlen)
@@ -246,32 +254,42 @@ def dit_text_mask(self, txtlen, device):
         return None
 
     mask = mask_of(owner.to(device), None)
-    self.dit_textcache = (txtlen, mask)
+    self.dit_textcache = (key, mask)
     return mask
+
+
+def layout_images(self):
+    """The images of the running call where Random divides each in its own way. A mask
+    is made for every one of them then, and a single one for all of them otherwise."""
+    return getattr(self, "layout_rows", None) or (0,)
 
 
 def dit_joint_mask(self, tokens, txtlen, device, text_first=True):
     """Text first, then image, as Krea2 and Z-Image lay the joint sequence out.
     MOSS-Image puts the image first and the text after it."""
     cache = getattr(self, "dit_jointcache", None)
-    if cache is not None and cache[0] == (tokens, txtlen, text_first):
+    key = (tokens, txtlen, text_first, owner_key(), layout_images(self))
+    if cache is not None and cache[0] == key:
         return cache[1]
 
     text = text_owners(self, txtlen)
-    image = dit_owners(self, tokens - txtlen)
-    if text is None or image is None or len(set(int(x) for x in image.unique()) - {PAD}) < 2:
-        return None
+    masks = []
+    for number in layout_images(self):
+        image = dit_owners(self, tokens - txtlen, number)
+        if text is None or image is None or len(set(int(x) for x in image.unique()) - {PAD}) < 2:
+            return None
 
-    is_img = torch.zeros(tokens, dtype=torch.bool, device=device)
-    if text_first:
-        owner = torch.cat([text.to(device), image.to(device)])
-        is_img[txtlen:] = True
-    else:
-        owner = torch.cat([image.to(device), text.to(device)])
-        is_img[:tokens - txtlen] = True
+        is_img = torch.zeros(tokens, dtype=torch.bool, device=device)
+        if text_first:
+            owner = torch.cat([text.to(device), image.to(device)])
+            is_img[txtlen:] = True
+        else:
+            owner = torch.cat([image.to(device), text.to(device)])
+            is_img[:tokens - txtlen] = True
+        masks.append(mask_of(owner, is_img))
 
-    mask = mask_of(owner, is_img)
-    self.dit_jointcache = ((tokens, txtlen, text_first), mask)
+    mask = torch.cat(masks) if len(masks) > 1 else masks[0]
+    self.dit_jointcache = (key, mask)
     return mask
 
 
@@ -288,14 +306,22 @@ def dit_joint_mask(self, tokens, txtlen, device, text_first=True):
 # rather than closing it, and only while the layout is being decided. The rest of
 # the run sees the whole prompt with nothing masked, and knits the regions
 # together.
+#
+# What the penalty costs is the count of people. A region that hears less of its
+# neighbours does not know somebody is standing there already, and draws another
+# one on the border: two regions of one girl each come out as three. At 0 the count
+# is right and moods run into each other. There is no value good for both, so it is
+# a setting, and this is its default.
 ANIMA_SELF_PENALTY = -0.6  # added to the logits of attention across regions
+# How long they are held apart is a setting as well: longer keeps the features of the
+# regions from mixing, and binds the picture more to their borders.
 ANIMA_END = 0.35  # of the schedule, after which nothing is masked at all
 
 
 def anima_masking(self):
     """Whether the layout is still being decided."""
     total = getattr(self, "total_step", 0) or 0
-    return total <= 0 or self.step < total * ANIMA_END
+    return total <= 0 or self.step < total * getattr(self, "anima_end", ANIMA_END)
 
 
 def anima_biases(self, tokens, dtype, device):
@@ -305,16 +331,30 @@ def anima_biases(self, tokens, dtype, device):
     owner = neo_owner
     if owner is None:
         return None
-
-    cache = getattr(self, "dit_animacache", None)
-    if cache is not None and cache[0] == (tokens, dtype, owner.shape[0]):
-        return cache[1]
-
-    masks = dit_masks(self, tokens)
-    if masks is None or len(masks) != int(owner.max()) + 1:
+    layout = anima_masking(self)
+    if not layout and not neo_words:
         return None
 
-    owner = owner.to(device)
+    penalty = getattr(self, "anima_penalty", ANIMA_SELF_PENALTY)
+    key = (tokens, dtype, tuple(torch.bincount(owner).tolist()), layout, tuple(neo_words), penalty,
+           layout_images(self))
+    cache = getattr(self, "dit_animacache", None)
+    if cache is not None and cache[0] == key:
+        return cache[1]
+
+    made = []
+    for image in layout_images(self):
+        masks = dit_masks(self, tokens, image)
+        if masks is None or len(masks) != int(owner.max()) + 1:
+            return None
+        made.append(anima_bias(masks, owner.to(device), tokens, dtype, device, layout, penalty))
+    biases = made[0] if len(made) == 1 else tuple(None if one[0] is None else torch.cat(one) for one in zip(*made))
+    self.dit_animacache = (key, biases)
+    return biases
+
+
+def anima_bias(masks, owner, tokens, dtype, device, layout, penalty):
+    """The same for the regions of a single image."""
     covers = [m.reshape(-1).to(device) > 0 for m in masks]
 
     cross = torch.zeros((tokens, owner.shape[0]), dtype=torch.bool, device=device)
@@ -326,15 +366,23 @@ def anima_biases(self, tokens, dtype, device):
     if stray.any():
         cross[stray] = (owner == 0)[None, :]
 
-    within = torch.zeros((tokens, tokens), dtype=torch.bool, device=device)
-    for rows in covers:
-        within |= rows[:, None] & rows[None, :]
-    within.fill_diagonal_(True)
+    if not layout:
+        # The prompts are open to everyone from here on, but a word taken away from
+        # one region must not go missing in the others
+        kept = torch.zeros(owner.shape[0], dtype=torch.bool, device=device)
+        for start, end in neo_words:
+            kept[start:end] = True
+        return torch.where(cross | ~kept[None, :], 0.0, float("-inf")).to(dtype)[None, None], None
 
-    biases = (torch.where(cross, 0.0, float("-inf")).to(dtype)[None, None],
-              torch.where(within, 0.0, ANIMA_SELF_PENALTY).to(dtype)[None, None])
-    self.dit_animacache = ((tokens, dtype, owner.shape[0]), biases)
-    return biases
+    lean = None  # without a penalty the self attention is the model's own
+    if penalty:
+        within = torch.zeros((tokens, tokens), dtype=torch.bool, device=device)
+        for rows in covers:
+            within |= rows[:, None] & rows[None, :]
+        within.fill_diagonal_(True)
+        lean = torch.where(within, 0.0, penalty).to(dtype)[None, None]
+
+    return torch.where(cross, 0.0, float("-inf")).to(dtype)[None, None], lean
 
 
 def hook_anima_attention(self, module):
@@ -345,17 +393,17 @@ def hook_anima_attention(self, module):
     is_self = module.is_SelfAttn
 
     def torch_attention_op(q, k, v, transformer_options=None):
-        biases = anima_biases(self, q.shape[1], q.dtype, q.device) if anima_masking(self) else None
-        if biases is None:
+        biases = anima_biases(self, q.shape[1], q.dtype, q.device)
+        bias = None if biases is None else biases[1] if is_self else biases[0]
+        if bias is None:
             return original(q, k, v, transformer_options=transformer_options)
 
         from backend.attention import attention_pytorch
         heads = q.shape[-2]
         flat = lambda t: rearrange(t, "b ... h d -> b h ... d").view(t.shape[0], heads, -1, t.shape[-1])
-        return attention_pytorch(flat(q), flat(k), flat(v), heads,
-                                 mask=biases[1] if is_self else biases[0], skip_reshape=True)
+        return attention_pytorch(flat(q), flat(k), flat(v), heads, mask=bias, skip_reshape=True)
 
-    torch_attention_op.rp_hooked = True
+    torch_attention_op.regional_prompter_hooked = True
     return torch_attention_op
 
 
@@ -376,7 +424,7 @@ def hook_dit_forwards(self, root_module, remove=False):
         if kind == "SelfCrossAttention":
             # Anima, masked at the attention itself rather than through a block
             if remove:
-                if getattr(module.torch_attention_op, "rp_hooked", False):
+                if getattr(module.torch_attention_op, "regional_prompter_hooked", False):
                     module.__dict__.pop("torch_attention_op", None)
             elif "torch_attention_op" not in module.__dict__:
                 module.torch_attention_op = hook_anima_attention(self, module)
@@ -395,20 +443,20 @@ def hook_dit_forwards(self, root_module, remove=False):
             continue
 
         if remove:
-            original = getattr(module.forward, "rp_original", None)
+            original = getattr(module.forward, "regional_prompter_original", None)
             if original is not None:
-                if module.forward.rp_had_instance:
+                if module.forward.regional_prompter_had_instance:
                     module.forward = original
                 else:
                     module.__dict__.pop("forward", None)
-        elif not getattr(module.forward, "rp_hooked", False):
-            hooked.rp_had_instance = "forward" in module.__dict__
+        elif not getattr(module.forward, "regional_prompter_hooked", False):
+            hooked.regional_prompter_had_instance = "forward" in module.__dict__
             module.forward = hooked
 
 
 def rp_hook(original, forward):
-    forward.rp_hooked = True
-    forward.rp_original = original
+    forward.regional_prompter_hooked = True
+    forward.regional_prompter_original = original
     return forward
 
 
@@ -586,15 +634,15 @@ def hook_forwards_x(self, root_module: torch.nn.Module, remove=False):
     for name, module in root_module.named_modules():
         if "attn2" in name and module.__class__.__name__ == "CrossAttention":
             if remove:
-                original = getattr(module.forward, "rp_original", None)
+                original = getattr(module.forward, "regional_prompter_original", None)
                 if original is not None:
-                    if module.forward.rp_had_instance:
+                    if module.forward.regional_prompter_had_instance:
                         module.forward = original
                     else:
                         module.__dict__.pop("forward", None)
-            elif not getattr(module.forward, "rp_hooked", False):
+            elif not getattr(module.forward, "regional_prompter_hooked", False):
                 hooked = rp_hook(module.forward, hook_forward(self, module))
-                hooked.rp_had_instance = "forward" in module.__dict__
+                hooked.regional_prompter_had_instance = "forward" in module.__dict__
                 module.forward = hooked
 
 ################################################################################
@@ -603,9 +651,11 @@ def hook_forwards_x(self, root_module: torch.nn.Module, remove=False):
 def hook_forward(self, module):
     def forward(x, context=None, mask=None, additional_tokens=None, n_times_crossframe_attn_in_self=0, value = None, transformer_options=None):
         pndealer(self,context)
+        rows = self.rowmap.rows(context, transformer_options) or guess_rows(self, x.shape[0])
+        now = {"image": 0, "region": 0, "images": [row[1] for row in rows]} # whose rows are being computed
         
         if self.hr_returner():
-            return main_forward(module, x, context, mask, x.shape[0] // self.batch_size, self.isvanilla,userpp =True,step = self.step, is_sdxl = self.is_sdxl)
+            return whole_forward(self, module, x, context, mask, rows)
         
         if self.debug and self.count == 0:
             print("\ninput : ", x.size())
@@ -640,7 +690,7 @@ def hook_forward(self, module):
         contexts = context.clone()
 
         # SBM Matrix mode.
-        def matsepcalc(x,contexts,mask,pn,divide):
+        def matsepcalc(x,contexts,mask,pn):
             db(self,f"in MatSepCalc")
             h_states = []
             xs = x.size()[1]
@@ -664,11 +714,11 @@ def hook_forward(self, module):
                 if cnet_ext > 0:
                     context = torch.cat([context,contexts[:,-cnet_ext:,:]],dim = 1)
                     
-                negpip = negpipdealer(i,pn)
+                negpip = negpipdealer(self,i,pn,now["image"])
 
                 i = i + 1
 
-                out = main_forward(module, x, context, mask, divide, self.isvanilla,userpp =True,step = self.step, is_sdxl = self.is_sdxl, negpip = negpip)
+                out = main_forward(module, x, context, mask, userpp =True,step = self.step, is_sdxl = self.is_sdxl, negpip = negpip)
 
                 if len(self.nt) == 1 and not pn:
                     db(self,"return out for NP")
@@ -692,14 +742,14 @@ def hook_forward(self, module):
                     if cnet_ext > 0:
                         context = torch.cat([context,contexts[:,-cnet_ext:,:]],dim = 1)
                         
-                    negpip = negpipdealer(i,pn)
+                    negpip = negpipdealer(self,i,pn,now["image"])
 
                     db(self,f"tokens : {tll[i][0]*TOKENSCON}-{tll[i][1]*TOKENSCON}")
                     i = i + 1 + dcell.breaks
                     # if i >= contexts.size()[1]: 
                     #     indlast = True
 
-                    out = main_forward(module, x, context, mask, divide, self.isvanilla,userpp = self.pn, step = self.step, is_sdxl = self.is_sdxl,negpip = negpip)
+                    out = main_forward(module, x, context, mask, userpp = pn, step = self.step, is_sdxl = self.is_sdxl,negpip = negpip)
                     db(self,f" dcell.breaks : {dcell.breaks}, dcell.ed : {dcell.ed}, dcell.st : {dcell.st}")
                     if len(self.nt) == 1 and not pn:
                         db(self,"return out for NP")
@@ -749,12 +799,11 @@ def hook_forward(self, module):
                 elif "Vertical" in self.mode:
                     ox = torch.cat(v_states,dim = 1) # Cols first mode, concat to cols.
                 elif "Ran" in self.mode:
-                    if self.usebase:
-                        ox = outb * makerrandman(self.ranbase,dsh,dsw).view(-1, 1)
+                    # the shares of base and region are fractions, so they must not be
+                    # rounded to whole numbers here
                     ox = torch.zeros_like(v_states[0])
-                    for state, filter in zip(v_states, self.ransors):
-                        filter = makerrandman(filter,dsh,dsw)
-                        ox = ox + state * filter.view(-1, 1)
+                    for state, share in zip(([outb] if self.usebase else []) + v_states, random_shares(self, now["images"], dsh, dsw)):
+                        ox = ox + state * share.to(x)
                     return ox
 
                 h_states.append(ox)
@@ -765,7 +814,7 @@ def hook_forward(self, module):
             ox = ox.reshape(x.size()[0],x.size()[1],x.size()[2]) # Restore to 3d source.  
             return ox
 
-        def masksepcalc(x,contexts,mask,pn,divide):
+        def masksepcalc(x,contexts,mask,pn):
             db(self,f"in MaskSepCalc")
             xs = x.size()[1]
             (dsh,dsw) = split_dims(xs, height, width, self)
@@ -782,10 +831,10 @@ def hook_forward(self, module):
                 if cnet_ext > 0:
                     context = torch.cat([context,contexts[:,-cnet_ext:,:]],dim = 1)
 
-                negpip = negpipdealer(i,pn) 
+                negpip = negpipdealer(self,i,pn,now["image"])
 
                 i = i + 1
-                out = main_forward(module, x, context, mask, divide, self.isvanilla, is_sdxl = self.is_sdxl, negpip = negpip)
+                out = main_forward(module, x, context, mask, is_sdxl = self.is_sdxl, negpip = negpip)
 
                 if len(self.nt) == 1 and not pn:
                     db(self,"return out for NP")
@@ -817,10 +866,11 @@ def hook_forward(self, module):
                     context = torch.cat([context,contexts[:,-cnet_ext:,:]],dim = 1)
                     
                 db(self,f"tokens : {tll[i][0]*TOKENSCON}-{tll[i][1]*TOKENSCON}")
+                negpip = negpipdealer(self,i,pn,now["image"])
                 i = i + 1
                 # if i >= contexts.size()[1]: 
                 #     indlast = True
-                out = main_forward(module, x, context, mask, divide, self.isvanilla, is_sdxl = self.is_sdxl)
+                out = main_forward(module, x, context, mask, is_sdxl = self.is_sdxl, negpip = negpip)
                 if len(self.nt) == 1 and not pn:
                     db(self,"return out for NP")
                     return out
@@ -838,7 +888,7 @@ def hook_forward(self, module):
             ox = ox.reshape(x.size()[0],x.size()[1],x.size()[2]) # Restore to 3d source.  
             return ox
 
-        def promptsepcalc(x, contexts, mask, pn,divide):
+        def promptsepcalc(x, contexts, mask, pn):
             h_states = []
 
             tll = self.pt if pn else self.nt
@@ -846,20 +896,22 @@ def hook_forward(self, module):
             db(self,f"tokens : {tll},pn : {pn}")
 
             for i, tl in enumerate(tll):
-                context = contexts[:, tl[0] * TOKENSCON : tl[1] * TOKENSCON, :]
+                # in Latent mode every region is a conditioning of its own
+                context = contexts if "La" in self.calc else contexts[:, tl[0] * TOKENSCON : tl[1] * TOKENSCON, :]
                 # SBM Controlnet sends extra conds at the end of context, apply it to all regions.
                 cnet_ext = contexts.shape[1] - (contexts.shape[1] // TOKENSCON) * TOKENSCON
-                if cnet_ext > 0:
+                if cnet_ext > 0 and "La" not in self.calc:
                     context = torch.cat([context,contexts[:,-cnet_ext:,:]],dim = 1)
                 
                 db(self,f"tokens3 : {tl[0]*TOKENSCON}-{tl[1]*TOKENSCON}")
                 db(self,f"extra-tokens : {cnet_ext}")
 
-                userpp = pn and i == 0
+                # the target words are counted in the first prompt, so only its map will do
+                userpp = pn and i == 0 and now["region"] == 0
 
-                negpip = negpipdealer(self.condi,pn) if "La" in self.calc else negpipdealer(i,pn)
+                negpip = negpipdealer(self,now["region"] if "La" in self.calc else i,pn,now["image"])
 
-                out = main_forward(module, x, context, mask, divide, self.isvanilla, userpp = userpp, width = dsw, height = dsh,
+                out = main_forward(module, x, context, mask, userpp = userpp, width = dsw, height = dsh,
                                                  tokens = self.pe, step = self.step, is_sdxl = self.is_sdxl, negpip = negpip, inhr = self.in_hr)
 
                 if (len(self.nt) == 1 and not pn) or ("Pro" in self.mode and "La" in self.calc):
@@ -903,47 +955,36 @@ def hook_forward(self, module):
             else:
                 return outb
 
-        if self.eq:
+        calc = masksepcalc if "Mas" in self.mode else promptsepcalc if "Pro" in self.mode else matsepcalc
+        latent = "La" in self.calc
+        extension = getattr(self,"negpip",None)
+        negpip = self.words.live or getattr(extension,"conds",None) or getattr(extension,"unconds",None)
+
+        if self.pt == self.nt and not negpip and "Pro" not in self.mode:
             db(self,"same token size and divisions")
-            if "Mas" in self.mode:
-                ox = masksepcalc(x, contexts, mask, True, 1)
-            elif "Pro" in self.mode:
-                ox = promptsepcalc(x, contexts, mask, True, 1)
-            else:
-                ox = matsepcalc(x, contexts, mask, True, 1)
-        elif x.size()[0] == 1 * self.batch_size:
-            db(self,"different tokens size")
-            if "Mas" in self.mode:
-                ox = masksepcalc(x, contexts, mask, self.pn, 1)
-            elif "Pro" in self.mode:
-                ox = promptsepcalc(x, contexts, mask, self.pn, 1)
-            else:
-                ox = matsepcalc(x, contexts, mask, self.pn, 1)
+            ox = calc(x, contexts, mask, True)
         else:
-            db(self,"same token size and different divisions")
-            # SBM You get 2 layers of x, context for pos/neg.
-            # Each should be forwarded separately, pairing them up together.
-            if self.isvanilla: # SBM Ddim reverses cond/uncond.
-                nx, px = x.chunk(2)
-                conn,conp = contexts.chunk(2)
-            else:
-                px, nx = x.chunk(2)
-                conp,conn = contexts.chunk(2)
-            if "Mas" in self.mode:
-                opx = masksepcalc(px, conp, mask, True, 2)
-                onx = masksepcalc(nx, conn, mask, False, 2)
-            elif "Pro" in self.mode:
-                opx = promptsepcalc(px, conp, mask, True, 2)
-                onx = promptsepcalc(nx, conn, mask, False, 2)
-            else:
-                # SBM I think division may have been an incorrect patch.
-                # But I'm not sure, haven't tested beyond DDIM / PLMS.
-                opx = matsepcalc(px, conp, mask, True, 2)
-                onx = matsepcalc(nx, conn, mask, False, 2)
-            if self.isvanilla: # SBM Ddim reverses cond/uncond.
-                ox = torch.cat([onx, opx])
-            else:
-                ox = torch.cat([opx, onx])  
+            # Each prompt has chunk spans of its own, so the positive and the negative
+            # rows are computed apart, and so are images whose NegPiP words differ.
+            # Prompt mode numbers its attention maps by row and keeps a batch together.
+            parts = {}
+            for (positive, image, region), own in groups(rows, self.words.live and not self.words.alike).items():
+                key = (positive, 0 if "Pro" in self.mode else image, region if latent else 0)
+                parts.setdefault(key, []).extend(own)
+            ox = None
+            for (positive, image, region), own in parts.items():
+                now["image"], now["region"] = image, region
+                own = sorted(own)
+                now["images"] = [rows[i][1] for i in own]
+                whole = len(own) == x.shape[0]
+                part = calc(x if whole else x[own], contexts if whole else contexts[own],
+                            mask if whole or mask is None else mask[own], positive)
+                if whole:
+                    ox = part
+                    break
+                if ox is None:
+                    ox = torch.empty((x.shape[0],) + part.shape[1:], dtype=x.dtype, device=part.device)
+                ox[own] = part.to(ox.dtype)
 
         self.count += 1
 
@@ -1089,23 +1130,58 @@ def makerrandman(mask, h, w, latent = False): # make masks from attention cache 
     mask = torch.round(mask).long()
     return mask
 
-def negpipdealer(i,pn):
-    negpip = None
-    from modules.scripts import scripts_txt2img
-    for script in scripts_txt2img.alwayson_scripts:
-        if "negpip.py" in script.filename:
-            negpip = script
+def random_shares(self, images, h, w):
+    """The Random areas on a grid of tokens, a (rows or 1, tokens, 1) tensor for each
+    region. images: the one every row belongs to. Resizing goes through an image of PIL,
+    too slow to do it again for every layer."""
+    known = self.__dict__.setdefault("ranshares", {})
+    def shares(image):
+        if (image, h, w) not in known:
+            known[image, h, w] = [makerrandman(area, h, w, True).reshape(1, -1, 1) for area in areas_of(self, image)]
+        return known[image, h, w]
+    if not varied(self):
+        return shares(0)
+    return [torch.cat(regions) for regions in zip(*(shares(image) for image in images))]
 
-    if negpip:
-        conds = negpip.conds if pn else negpip.unconds
-        tokens = negpip.contokens if pn else negpip.untokens
-        if conds and len(conds) >= i + 1:
-            if conds[i] is not None:
-                return [conds[i],tokens[i]]
-        else:
-            return None
-    else:
+def negpipdealer(self, i, pn, image = 0):
+    """[tokens, how many] of the NegPiP words of region i, or None: those collected by
+    Regional Prompter, else those of the NegPiP extension."""
+    if self.words.live:
+        words = self.words.get(pn, image, i)
+        return [words.tokens.unsqueeze(0), len(words)] if words else None
+
+    negpip = getattr(self, "negpip", None)
+    if not negpip:
         return None
+    conds = getattr(negpip, "conds" if pn else "unconds", None)
+    tokens = getattr(negpip, "contokens" if pn else "untokens", None)
+    if conds and len(conds) >= i + 1 and conds[i] is not None:
+        return [conds[i],tokens[i]]
+    return None
+
+def whole_forward(self, module, x, context, mask, rows):
+    """The attention without regions, for the pass they are switched off in. The words
+    taken out of the prompt still have to be taken out of the picture."""
+    if not self.words.live:
+        return main_forward(module, x, context, mask)
+    ox = None
+    for (positive, image, _), own in groups(rows, not self.words.alike).items():
+        words = self.words.merged(positive, image)
+        part = main_forward(module, x[own], context[own], mask if mask is None else mask[own],
+                            negpip = [words.tokens.unsqueeze(0), len(words)] if words else None)
+        if ox is None:
+            ox = torch.empty((x.shape[0],) + part.shape[1:], dtype=x.dtype, device=part.device)
+        ox[own] = part.to(ox.dtype)
+    return ox
+
+def guess_rows(self, count):
+    """Which rows are positive, going by their number alone. Only for a web-ui that
+    does not tell what it is about to compute, where DDIM and PLMS put the negative
+    prompt first."""
+    if count <= self.batch_size:
+        return [(self.pn, i, 0) for i in range(count)]
+    half = count // 2
+    return [((i < half) != self.isvanilla, i % half, 0) for i in range(count)]
 
 def pndealer(self,context):
     if context is None:return

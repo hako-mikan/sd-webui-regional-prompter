@@ -15,12 +15,13 @@ def regional_loras(prompts, separator="AND"):
     return False
 
 
-def deduplicate_loras(prompt):
+def deduplicate_loras(prompt, by_name=False):
     # ADDCOMM repeats the tags, but a global adapter must only be loaded once.
+    # by_name: also where the strengths differ, for LoRARegioner sets those itself.
     seen = set()
 
     def unique(match):
-        tag = match.group(1)
+        tag = match.group(1).split(":")[0] if by_name else match.group(1)
         if tag in seen:
             return ""
         seen.add(tag)

@@ -9,6 +9,31 @@
 ## Language control / 言語制御
 ENGLISH: [![en](https://img.shields.io/badge/lang-en-red.svg)](https://github.com/hako-mikan/sd-webui-regional-prompter/blob/main/README.md)
 
+## 更新情報 2026.12.29.0000(JST)
+- 新しい生成モード[V-Gate](#v-gate)を追加。全領域を1回の推論で描き分け、CFG 1でも動作します
+- [NegPiP](#negpip)を内蔵。`(word:-1.0)`で、書いた領域からだけその要素を取り除けます。領域指定のないプロンプトでは画面全体に効きます
+- Anima, Z-Image, MOSS-ImageでPromptモードに対応（V-Gateを使用）
+- [Random](#random)分割を作り直し。大小の領域をテトリスのように敷き詰めた配置を自動で作り、人物が前後に重なる動きのある構図にします
+- [Region Start](#regionstart)を追加(Forge Neo専用)。最初の数ステップだけ各領域を独立した1枚の画像として描き、人数の多い絵で誰かが消えたり混ざったりするのを減らします
+- AnimaのAttentionモードで、self attentionのペナルティを[設定](#anima-penalty)で変更可能に。指定より多く人物が出るときに使います
+- AnimaのAttentionモードで、領域を分けておくステップの割合(これまで35%固定)を[設定](#anima-end)で変更可能に
+- Forge Neo 2.34に対応。領域ごとの長さが違うと`'list' object has no attribute 'shape'`が出ていました
+- Forge NeoのSD1.5/SDXLで、Latentモードの領域が分かれず色が焼けたようになる問題を修正
+- 領域に個別のLoRAがあると、共通プロンプトのLoRAが領域の数だけ重ねて適用され、複数のLoRAで絵が壊れる問題を修正(#422)
+- A1111とreForgeで、複数の領域に書いた同じLoRAが重ねて適用される問題を修正
+- 「disable convert 'AND' to 'BREAK'」使用時、Attentionモードで領域や共通プロンプトの中に`AND`があると絵が壊れる問題を修正(#426)
+- Dynamic Promptsなどでバッチ内のプロンプトが異なるとき、領域が隣にずれる問題を修正(#403)
+- A1111のAttentionモードで、ネガティブの長さが全領域の合計と同じとき、誤ったヘッド数で計算していた問題を修正
+- 同じ条件のDDIM, PLMS, UniPCで、ポジティブとネガティブを取り違えていた問題を修正
+- Forge NeoのAttentionモードで、Hires fixが`shape ... is invalid for input of size`で止まる問題を修正（Neoがサイズを丸めるため）
+- Forge系のLatentとPromptモードの組み合わせで、CFGが倍増していた問題を修正
+- 区切りのないネガティブが「Use common negative prompt」で消える問題、infotextの貼り付けでタブが切り替わらない問題を修正
+- Regional Prompterを一度使うと、オフに戻した後も単体のNegPiPがプロンプトを`BREAK`や`AND`で区切って処理していた問題を修正
+- sd-webui-vgate-regionalを同時に入れていると、Latentモードで領域が混ざる問題と、片方のパネルのチェックでもう片方が有効になる問題を修正
+- プリセットの書き込み中にweb-uiが終了しても、プリセットが失われないように変更
+
+**上記に当てはまる場合、以前のバージョンと絵が変わります。** 特に共通プロンプトにLoRAを書いていた場合は、書いたとおりの強度になります。効きが弱く感じたら強度を上げてください。
+
 ## 更新情報 2026.10.25.0100(JST)
 - Forge NeoのMOSS-ImageにLatent/Attentionモードで対応
 - 2026.09.04の更新以降、A1111とreForgeで`No module named 'backend'`のエラーが出て動作しなかった問題を修正
@@ -36,7 +61,7 @@ ENGLISH: [![en](https://img.shields.io/badge/lang-en-red.svg)](https://github.co
 
 　これらのモデルはプロンプトを75トークンごとに分割しないため、SD/SDXLのように一つのプロンプトを切り分けることができません。代わりに領域ごとに個別にエンコードし、モデル自身のattentionの中で領域を分離します。画像トークンからは画像全体が見えたままなので一枚の絵としてまとまり、テキストは自分の領域のものだけが見えます。[こちら](https://note.com/gcem156/n/n5489ac014a55)で解説されている手法です。MOSS-Imageは系列の並びが逆で、画像の後にテキストが続きます。また2つのtext embedderブロックはテキストだけを見るので、ここでも領域ごとに分けています。トークンの格子が16pxなので、領域の境界が階段状になることがあります。
 
-　Animaは単独のcross attentionを持つ構造なので、一つのsoftmaxの中で領域を分けることができません。こちらもcross attentionは同様にブロックし、加えてself attentionには閉じるのではなく小さなペナルティを与えます。適用するのはスケジュールの最初の1/3だけで、それ以降はマスクを外してモデルに領域をなじませます。これはComfyUI用の[Anima Regional Conditioning](https://github.com/Sen-sou/Comfyui-Anima-Regional-Conditioning)の手法に倣ったものです。self attentionを完全に閉じると分離は強くなりますが、各領域が自分の半分だけで構図を組むためコラージュになります。
+　Animaは単独のcross attentionを持つ構造なので、一つのsoftmaxの中で領域を分けることができません。こちらもcross attentionは同様にブロックし、加えてself attentionには閉じるのではなく小さなペナルティを与えます。適用するのはスケジュールの最初の1/3だけで、それ以降はマスクを外してモデルに領域をなじませます。これはComfyUI用の[Anima Regional Conditioning](https://github.com/Sen-sou/Comfyui-Anima-Regional-Conditioning)の手法に倣ったものです。self attentionを完全に閉じると分離は強くなりますが、各領域が自分の半分だけで構図を組むためコラージュになります。ペナルティの値は[設定](#anima-penalty)で変更できます。
 
 　これらのモデルでのAttentionモードは、2領域ならLatentモードとほぼ同等の速度で、領域を増やすほど有利になります（モデルの実行は領域数に関わらず1回です）。ただし通常の生成よりは低速です。SageAttentionなどの融合カーネルはマスク引数を受け取っても無視するため、マスクを使う計算はPyTorch標準のattentionを通す必要があります。
 
@@ -115,6 +140,34 @@ LoRAを分離したい場合こちらを使用して下さい。生成時間は�
 [figma](https://civitai.com/models/7984/figma-anime-figures)LoRAを左右に分離して作成した例。  
 <img src="https://github.com/hako-mikan/sd-webui-regional-prompter/blob/imgs/sample2.jpg" width="400">
 
+#### <a id="v-gate">V-Gate</a>
+AttentionモードとLatentモードは領域ごとに計算して結果を合成します。V-Gateは全領域を含む1つのプロンプトでモデルを1回だけ動かし、attentionのValueだけを変えます。各領域では自分のプロンプトの単語を強め、他の領域の単語を差し引きます。1枚の絵としての構図が保たれ、境界が目立ちにくく、CFG 1でも動作します。
+
+| | SD1.5, SDXL | Anima | Z-Image, Lumina2 | MOSS-Image | Krea2, Flux |
+|---|---|---|---|---|---|
+| A1111, reForge, Forge | ○ | - | - | - | × |
+| Forge Neo | ○ | ○ | ○ | ○ | × |
+
+対応していないモデルではAttentionモードで生成します。
+
+- Own strength：領域自身の単語を強める度合い。1で変化なし
+- Cross strength：他の領域の単語を残す度合い。1で変化なし、0で除去、マイナスで遠ざけます
+- Border of the regions：`exact_mask`はマスクに従い、`voronoi_soft`は領域同士をなじませます。細い領域が多いとき、`voronoi_soft`では隣の色が混ざりやすくなります
+- Apply (word:1.5) to the Values as well：構図をずらさない強調です。Own strengthに掛け合わされるので、(word:1.1)はそのままの語より少し強くなります。強調に対応していないモデルでも効きます
+
+Matrix, Mask, Prompt(Prompt-Ex)は他のモードと同じように使えます。LoRAの領域別適用と、ネガティブプロンプトの領域指定はできません。V-Gateはsd-webui-vgate-regionalから取り込んだものです。同拡張にあるMiniMax-H3用のコードは、動作するweb-uiがまだないため含めていません。
+
+Promptでは分割比(Divide Ratio)を使わず、絵の中で各プロンプトの位置を探します。並び順は指定できないので、人物を順に並べるときはMatrixを使ってください。Own strengthとCross strengthは、Promptでは同じ値でも強めに効きます。
+
+### <a id="negpip">NegPiP</a>
+「NegPiP」にチェックを入れると、マイナスの重みを付けた単語が描かれにくくなります。3つのモードすべてで、書いた領域にだけ効きます。
+```
+2girls, street ADDCOMM silver hair, (glasses:-1.5) ADDCOL orange hair, round glasses
+```
+共通プロンプトやベースプロンプトに書くと全領域に効きます。共通プロンプトと領域の両方に同じ単語がある場合、重ねずに1回だけ、領域側の重みで効きます。Regional Prompterが有効なら、領域指定のないプロンプトでも使えます。重みは-0.5から-2程度が目安です。Krea2では効きが弱めです。Animaでは、AttentionとLatentの強さをV-Gateに近づけてあります。領域指定のないプロンプトでは、単体の拡張と同じくその5倍で効きます。
+
+[sd-webui-negpip](https://github.com/hako-mikan/sd-webui-negpip)と同じ手法です。両方入れても構いません。Regional Prompterが有効で「NegPiP」にチェックがある間は、単体のNegPiPはチェックの状態に関わらずその生成では無効になります。それ以外の場合と、ADetailerによる顔の描き直しでは、単体のNegPiPがこれまでどおり動作します。
+
 ### Split mode
 分割方向を指定します。水平、垂直方向が指定できます。
 
@@ -155,6 +208,46 @@ Base Ratio :
 ```
 
 ![2d](https://github.com/hako-mikan/sd-webui-regional-prompter/blob/imgs/2d.jpg)
+
+### <a id="random">Random</a>
+`Main Splitting`で`Random`を選ぶと、大小の領域をテトリスのように隙間なく敷き詰めた配置を自動で作ります。縦や横に等分すると全員が同じ大きさで横一列に並びますが、Randomでは大きさと位置がばらけるので、人物が前後に重なる構図になります。Attention, Latent, V-Gateのすべてで使えます。複数の人物を描き分けるならV-Gateがおすすめです。
+```
+6girls, fighting, dynamic pose BREAK
+1girl, red hair, red dress BREAK
+1girl, orange hair, holding hammer BREAK
+...
+```
+領域の数はプロンプトの区切りの数で決まります。`ADDCOL`, `ADDROW`, `BREAK`のどれで区切っても同じです。
+
+- Divide Ratio：各領域の平均的な大きさです。`2,1,1`なら1番目の領域が他の2倍ほどになります。足りない分は1として扱います
+- layout seed：配置を決めるシードです。-1では画像のシードに合わせて毎回変わります。使った値は画像の生成情報に記録され、読み込むと同じ配置に戻ります
+- difference in size：領域の大きさの差です。0でほぼ同じ、1で最も差が付きます
+- shuffle and keep：新しい配置を作って表示し、そのシードに固定します
+- new one for each seed：layout seedを-1に戻します
+- visualize and make template：画像のサイズとプロンプトに合わせた配置を表示します。layout seedが-1のときは一例です
+
+layout seedが-1のとき、配置は1回のバッチの中でも画像ごとに変わります。気に入った画像は、そのシードだけで同じ配置を再現できます。バッチの全員を同じ配置にするには、layout seedに数値を入れてください。
+
+## <a id="regionstart">Region Start</a>
+Forge Neo専用。最初の数ステップだけ、各領域を切り出して独立した1枚の画像として描きます。残りのステップは、選んだCalc Mode(Attention, Latent, V-Gate)で全体を1枚の絵として仕上げます。
+
+モデルは`6girls`を絵全体の話として読むため、6分の1の領域を割り当てられた人物は消えたり、隣と混ざったりしがちです。Region Startでは構図が決まる間、それぞれの領域を「1人だけの小さな画像」として描くので、全員が出やすくなります。[Random](#random)との組み合わせで特に効果があります。
+
+スライダーで、全ステップのうちどれだけをこの方法で描くかを指定します。0でオフです。目安は次のとおりです。
+
+|モデル|目安|
+|----|----|
+|Anima, Krea 2, MOSS-Image|0.35|
+|SDXL|0.3|
+|Z-Image|0.25|
+|SD1.5|0.2|
+
+- 領域の境目がコマ割りのように残るときは値を下げ、人が足りないときは値を上げてください
+- 人数の指定は自動で読み替えます。共通プロンプトの`6girls`は、領域が6つなら各領域で`1girl`になります。人数が領域の数より少ないときは風景の領域があるとみなし、人数の指定を外します。領域のプロンプトに`1girl`や`2girls`と書いてあれば、そちらに従います
+- 空の領域と、マスクで塗られていない部分は、いつもどおり全体の絵として描きます
+- txt2imgの最初の生成だけで働きます。img2img, Hires. fixの2回目, Promptモードでは働きません
+- この間、NegPiPとControlNetは各領域に効きません。それ以降のステップでは通常どおり効きます
+- 値は画像の生成情報に記録されます
 
 ## <a id="inpaint">Mask regions aka inpaint+ (experimental function)</a>
  手描きマスク、またはアップロードされたマスクを使って領域を指定することができるようになりました。
@@ -275,6 +368,16 @@ green dress
 ###Use old active check box
 古いActiveボタンを使用する(TabExtentionを使用するとき)
 
+### <a id="anima-penalty">Anima, Attention mode: penalty on the self attention between regions</a>
+Forge Neo専用。構図が決まるまでの間、領域同士をどれだけ強く分けるかを-2から0で指定します。初期値は-0.6です。値は画像の生成情報に記録されます。
+- 初期値では、隣にすでに人がいることが領域に伝わりにくく、指定より多く人物が出ることがあります。人物を並べるときは0にしてください(4人までなら-0.1でもほぼ合います)。6人以上では0でも1人ほど多く出ることがあり、V-Gateの方が確実です
+- 0に近づけるほど、夜と昼のように雰囲気や背景の違う領域が混ざりやすくなります
+
+### <a id="anima-end">Anima, Attention mode: share of the steps in which the regions are held apart</a>
+Forge Neo専用。全ステップのうち、最初のどれだけの間領域を分けておくかを0から1で指定します。初期値は0.35です。値は画像の生成情報に記録されます。
+- それ以降は領域の制限がなくなり、全体が1枚の絵としてなじみます。その分、髪や服の特徴が隣と混ざりやすくなります
+- 1に近づけるほど特徴は混ざりにくくなり、構図は領域の境界に縛られます
+
 ## APIを通した利用方法
 APIを通してこの拡張を利用する場合には次の書式を使います。
 ```
@@ -291,7 +394,7 @@ APIを通してこの拡張を利用する場合には次の書式を使いま�
 |  1  |  Active  |True, False|Bool|False| 
 |  2  | debug   |True, False|Bool|False| 
 |  3  | Mode  |Matrix, Mask, Prompt|Text| Matrix|
-|  4  | Mode (Matrix)|Horizontal, Vertical, Columns, Rows|Text|Columns
+|  4  | Mode (Matrix)|Horizontal, Vertical, Columns, Rows, Random|Text|Columns
 |  5  | Mode (Mask)| Mask |Text|Mask 
 |  6  | Mode (Prompt)| Prompt, Prompt-Ex |Text|Prompt
 |  7 |  Ratios||Text|1,1,1
@@ -299,12 +402,25 @@ APIを通してこの拡張を利用する場合には次の書式を使いま�
 |  9 |  Use Base  |True, False|Bool|False| 
 |  10 | Use Common |True, False|Bool|False| 
 |  11 | Use Neg-Common   |True, False|Bool| False| 
-|  12 | Calcmode| Attention, Latent | Text  | Attention
+|  12 | Calcmode| Attention, Latent, V-Gate | Text  | Attention
 |  13 | Not Change AND   |True, False|Bool|False| 
 |  14 | LoRA Textencoder  ||Text|0|  
 |  15 | LoRA U-Net   |  | Text  | 0
 |  16 | Threshold   |  |Text| 0
 |  17 | Mask   |  | Text | 
+|  18 | LoRA stop step   |  | Text | 0
+|  19 | LoRA Hires stop step   |  | Text | 0
+|  20 | flip   |True, False| Bool | False
+|  21 | NegPiP   |True, False| Bool | True
+|  22 | V-Gate: (word:1.5)をValueにも適用   |True, False| Bool | True
+|  23 | V-Gate: Own strength   | 0.8 - 3.0 | Number | 1.6
+|  24 | V-Gate: Cross strength   | -3.5 - 1.0 | Number | -1.2
+|  25 | V-Gate: 境界   | exact_mask, voronoi_soft | Text | exact_mask
+|  26 | Random: layout seed   | -1, 0 - 4294967295 | Number | -1
+|  27 | Random: 大きさの差   | 0 - 1 | Number | 0.5
+|  28 | Region Start (Forge Neo)   | 0 - 1 | Number | 0
+
+21以降は省略できます。
 
 ### 設定例
 #### Matrix
